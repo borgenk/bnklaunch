@@ -17,8 +17,6 @@ use crate::present::{MAX_SURFACE_DIM, Present};
 use crate::shm::PixelBuffer;
 use crate::ui;
 
-/// Most recycled ids held at once.
-const MAX_IDS: usize = 256;
 /// Longest a frame holds for the configure that answers a resize.
 const CONFIGURE_GRACE_MS: u64 = 100;
 /// Most globals the compositor advertises that we track.
@@ -31,35 +29,21 @@ const MAX_RELEASED_KEYBOARDS: usize = 4;
 /// keeps is one of the six the launcher binds.
 const IFACE_CAP: usize = 64;
 
-/// Object ID allocator - starts at 2 since 1 is wl_display.
+/// Object ID allocator. It starts at 2, since 1 is wl_display, and only counts
+/// up: a launcher closes long before 32 bits of ids run out.
 pub struct IdAllocator {
     next_id: u32,
-    /// Ids the compositor has reported as deleted via wl_display.delete_id,
-    /// handed back out before bumping next_id so a long session that creates
-    /// and destroys many objects does not run the id space up.
-    free: ArrayVec<u32, MAX_IDS>,
 }
 
 impl IdAllocator {
     pub fn new() -> Self {
-        Self {
-            next_id: 2,
-            free: ArrayVec::new(),
-        }
+        Self { next_id: 2 }
     }
 
     pub fn allocate(&mut self) -> u32 {
-        if let Some(id) = self.free.pop() {
-            return id;
-        }
         let id = self.next_id;
         self.next_id += 1;
         id
-    }
-
-    /// Return an id the compositor reported as deleted to the free pool.
-    pub fn recycle(&mut self, id: u32) {
-        let _ = self.free.push(id);
     }
 }
 
@@ -105,7 +89,6 @@ pub struct Keyboard {
     /// Keyboards the seat took away, until the compositor confirms each is gone.
     /// A keymap already on its way to one still carries an fd.
     released: ArrayVec<u32, MAX_RELEASED_KEYBOARDS>,
-    pub focused: bool,
     pub xkb: Xkb,
 }
 
@@ -276,7 +259,6 @@ impl Client {
             keyboard: Keyboard {
                 id: None,
                 released: ArrayVec::new(),
-                focused: false,
                 xkb: Xkb::new()?,
             },
             key_repeat: KeyRepeat::default(),
@@ -390,7 +372,6 @@ impl Client {
                     if let Ok(id) = r.u32() {
                         self.clipboard.release_id(id);
                         self.keyboard.released.retain(|&k| k != id);
-                        self.ids.recycle(id);
                     }
                 }
                 _ => {}
@@ -465,51 +446,47 @@ impl Client {
 
         // wl_seat events
         if Some(msg.object) == self.bindings.seat {
-            match msg.opcode {
-                proto::wl_seat::EV_CAPABILITIES => {
-                    let mut r = msg.reader();
-                    let caps = r.u32()?;
-                    // A device that goes away takes its object with it, and gets a
-                    // new one when it comes back.
-                    if (caps & proto::wl_seat::CAP_KEYBOARD) == 0 {
-                        self.release_keyboard()?;
-                    }
-                    if (caps & proto::wl_seat::CAP_POINTER) == 0 {
-                        self.release_pointer()?;
-                    }
-                    // Request keyboard if available
-                    if (caps & proto::wl_seat::CAP_KEYBOARD) != 0 && self.keyboard.id.is_none() {
-                        let keyboard_id = self.ids.allocate();
-                        self.socket.request(
-                            msg.object,
-                            proto::wl_seat::GET_KEYBOARD,
-                            &[Arg::NewId(keyboard_id)],
-                        )?;
-                        self.keyboard.id = Some(keyboard_id);
-                    }
-                    // Request pointer if available
-                    if (caps & proto::wl_seat::CAP_POINTER) != 0 && self.pointer.id.is_none() {
-                        let pointer_id = self.ids.allocate();
-                        self.socket.request(
-                            msg.object,
-                            proto::wl_seat::GET_POINTER,
-                            &[Arg::NewId(pointer_id)],
-                        )?;
-                        self.pointer.id = Some(pointer_id);
-                        if let Some(manager_id) = self.bindings.cursor_shape_manager {
-                            let device_id = self.ids.allocate();
-                            self.socket.request(
-                                manager_id,
-                                proto::wp_cursor_shape_manager_v1::GET_POINTER,
-                                &[Arg::NewId(device_id), Arg::Object(pointer_id)],
-                            )?;
-                            self.pointer.shape_device = Some(device_id);
-                        }
-                    }
-                    self.socket.flush()?;
+            if msg.opcode == proto::wl_seat::EV_CAPABILITIES {
+                let mut r = msg.reader();
+                let caps = r.u32()?;
+                // A device that goes away takes its object with it, and gets a
+                // new one when it comes back.
+                if (caps & proto::wl_seat::CAP_KEYBOARD) == 0 {
+                    self.release_keyboard()?;
                 }
-                proto::wl_seat::EV_NAME => {}
-                _ => {}
+                if (caps & proto::wl_seat::CAP_POINTER) == 0 {
+                    self.release_pointer()?;
+                }
+                // Request keyboard if available
+                if (caps & proto::wl_seat::CAP_KEYBOARD) != 0 && self.keyboard.id.is_none() {
+                    let keyboard_id = self.ids.allocate();
+                    self.socket.request(
+                        msg.object,
+                        proto::wl_seat::GET_KEYBOARD,
+                        &[Arg::NewId(keyboard_id)],
+                    )?;
+                    self.keyboard.id = Some(keyboard_id);
+                }
+                // Request pointer if available
+                if (caps & proto::wl_seat::CAP_POINTER) != 0 && self.pointer.id.is_none() {
+                    let pointer_id = self.ids.allocate();
+                    self.socket.request(
+                        msg.object,
+                        proto::wl_seat::GET_POINTER,
+                        &[Arg::NewId(pointer_id)],
+                    )?;
+                    self.pointer.id = Some(pointer_id);
+                    if let Some(manager_id) = self.bindings.cursor_shape_manager {
+                        let device_id = self.ids.allocate();
+                        self.socket.request(
+                            manager_id,
+                            proto::wp_cursor_shape_manager_v1::GET_POINTER,
+                            &[Arg::NewId(device_id), Arg::Object(pointer_id)],
+                        )?;
+                        self.pointer.shape_device = Some(device_id);
+                    }
+                }
+                self.socket.flush()?;
             }
             return Ok(());
         }
@@ -551,12 +528,8 @@ impl Client {
                 proto::wl_keyboard::EV_ENTER => {
                     let mut r = msg.reader();
                     self.last_serial = r.u32()?;
-                    self.keyboard.focused = true;
                 }
-                proto::wl_keyboard::EV_LEAVE => {
-                    self.keyboard.focused = false;
-                    self.running = false;
-                }
+                proto::wl_keyboard::EV_LEAVE => self.running = false,
                 proto::wl_keyboard::EV_KEY => {
                     let mut r = msg.reader();
                     self.last_serial = r.u32()?;
@@ -847,7 +820,7 @@ impl Client {
                     false
                 }
             }
-            KeyAction::Tab | KeyAction::None => false,
+            KeyAction::None => false,
         };
         self.input_changed |= changed;
     }
@@ -1293,8 +1266,7 @@ mod tests {
 
     /// The compositor cancels a source when another client takes the
     /// clipboard. The client destroys it, and once the compositor confirms the
-    /// id is gone, the clipboard stops claiming messages for it: that id is
-    /// handed out again, and its next owner's events must reach it.
+    /// id is gone, the clipboard stops tracking it.
     #[test]
     fn a_cancelled_source_is_destroyed_and_released_with_its_id() {
         let (mut client, peer) = clipboard_client();
@@ -1328,20 +1300,7 @@ mod tests {
                 &[],
             )
             .expect("handle");
-        assert!(!claimed, "a deleted id belongs to whoever gets it next");
-    }
-
-    #[test]
-    fn id_allocator_reuses_recycled_ids() {
-        let mut ids = IdAllocator::new();
-        let a = ids.allocate();
-        let b = ids.allocate();
-        assert_eq!((a, b), (2, 3));
-
-        // A recycled id is handed back before next_id is bumped again.
-        ids.recycle(a);
-        assert_eq!(ids.allocate(), a);
-        assert_eq!(ids.allocate(), 4);
+        assert!(!claimed, "the deleted source is still tracked");
     }
 
     /// A client that has bound a seat and the cursor shape manager from the
@@ -1451,7 +1410,7 @@ mod tests {
     /// A keyboard that goes away releases its object and ends the repeat of the
     /// key it held. A keymap already sent to it still takes its fd off the queue,
     /// or the next keyboard's keymap would read that one. Once the compositor
-    /// confirms the id is gone, a new keyboard may get the same id.
+    /// confirms the id is gone, the client stops tracking it.
     #[test]
     fn a_keyboard_that_goes_away_stops_repeating_and_takes_its_late_keymap() {
         let (mut client, peer) = seat_client();
@@ -1489,10 +1448,11 @@ mod tests {
                 &[old],
             ))
             .expect("delete_id");
+        assert!(client.keyboard.released.is_empty(), "still tracked");
         capabilities(&mut client, &peer, proto::wl_seat::CAP_KEYBOARD);
-        assert_eq!(client.keyboard.id, Some(old), "the id is handed out again");
+        let new = client.keyboard.id.expect("keyboard");
         client
-            .handle_message(event(old, proto::wl_keyboard::EV_KEY, &press))
+            .handle_message(event(new, proto::wl_keyboard::EV_KEY, &press))
             .expect("key");
         assert!(client.key_repeat.time_until_due().is_some());
     }
@@ -1548,13 +1508,31 @@ mod tests {
         );
     }
 
+    /// The id of the first buffer the client made: the frame it draws into first,
+    /// and again once both have been shown.
+    fn first_buffer(peer: &Fd, shm: u32) -> u32 {
+        let requests = sent_requests(peer);
+        let pool = requests
+            .iter()
+            .find(|(object, opcode, _)| *object == shm && *opcode == proto::wl_shm::CREATE_POOL)
+            .map(|(_, _, body)| wire::Reader::new(body).u32().expect("pool id"))
+            .expect("a pool");
+        requests
+            .iter()
+            .find(|(object, opcode, _)| {
+                *object == pool && *opcode == proto::wl_shm_pool::CREATE_BUFFER
+            })
+            .map(|(_, _, body)| wire::Reader::new(body).u32().expect("buffer id"))
+            .expect("a buffer")
+    }
+
     /// Opcode 0 means five different things: wl_buffer.release,
     /// wl_seat.capabilities, wl_pointer.enter, wl_registry.global and
     /// wl_data_offer.offer. Only the object id tells them apart, so every event
     /// here carries the same opcode and differs only in who it is addressed to.
     #[test]
     fn opcode_zero_is_routed_by_object_and_never_by_opcode() {
-        let (mut client, _peer) = test_client();
+        let (mut client, peer) = test_client();
 
         // A surface with two frames, both committed, so the compositor holds
         // each of them and neither is free to draw into.
@@ -1563,6 +1541,7 @@ mod tests {
         client.bindings.shm = Some(client.ids.allocate());
         client.create_layer_surface(64, 64).expect("layer surface");
         client.create_buffer().expect("frames");
+        let frame = first_buffer(&peer, client.bindings.shm.expect("shm"));
         for frame in ["first frame", "second frame"] {
             let callback = client.ids.allocate();
             client
@@ -1588,7 +1567,6 @@ mod tests {
         assert!(client.pointer.id.is_some(), "the seat asked for a pointer");
 
         // A buffer release naming a frame, which frees it to draw into again.
-        let frame = client.present.current_buffer_id().expect("a frame");
         client
             .handle_message(event(frame, proto::wl_buffer::EV_RELEASE, &[]))
             .expect("release");

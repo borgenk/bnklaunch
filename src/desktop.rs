@@ -249,28 +249,6 @@ impl DesktopEntry {
         }
         0
     }
-
-    /// Whether this entry matches a search query, case-insensitively. The
-    /// search itself goes through score, having lowercased the query once for
-    /// the whole catalog; this is the same question asked of one entry.
-    #[cfg(test)]
-    pub fn matches(&self, query: &str) -> bool {
-        let mut q: ArrayString<NAME_CAP> = ArrayString::new();
-        push_lower(&mut q, query);
-        self.score(q.as_str()) > 0
-    }
-
-    /// The relevance of this entry to a query: higher sorts first, zero does not
-    /// match.
-    #[cfg(test)]
-    pub fn relevance(&self, query: &str) -> i32 {
-        if query.is_empty() {
-            return 0;
-        }
-        let mut q: ArrayString<NAME_CAP> = ArrayString::new();
-        push_lower(&mut q, query);
-        self.score(q.as_str())
-    }
 }
 
 /// Whether an entry with these OnlyShowIn and NotShowIn lists is shown on the
@@ -1012,106 +990,39 @@ Exec=env WINEPREFIX="/home/me/.wine" wine C:\\\\ProgramData\\\\Start\\ Menu\\\\A
         assert_eq!(argv("app; rm -rf ~"), ["app;", "rm", "-rf", "~"]);
     }
 
-    // === matches tests ===
+    // === search tests ===
 
-    #[test]
-    fn matches_empty_query() {
-        let entry = make_entry("Firefox", "firefox");
-        assert!(entry.matches(""), "empty query should match everything");
+    /// The names a search returns, best match first.
+    fn found(names: &[&str], query: &str) -> Vec<String> {
+        let entries: Vec<_> = names.iter().map(|name| make_entry(name, "x")).collect();
+        let results = search(&entries, query);
+        results.iter().map(|e| e.name.to_string()).collect()
     }
 
+    /// An exact match comes first, then names starting with the query, then
+    /// names holding it anywhere, and a name without it is left out. Between two
+    /// of a kind the shorter name wins.
     #[test]
-    fn matches_case_insensitive_prefix() {
-        let entry = make_entry("Firefox", "firefox");
-        assert!(entry.matches("fire"));
-        assert!(entry.matches("Fire"));
-        assert!(entry.matches("FIRE"));
-        assert!(entry.matches("firefox"));
-    }
-
-    #[test]
-    fn matches_substring_and_rejects_absent() {
-        let entry = make_entry("Firefox", "firefox");
-        assert!(entry.matches("fox"), "substring should match");
-        assert!(
-            !entry.matches("chrome"),
-            "absent substring should not match"
+    fn search_ranks_exact_then_prefix_then_substring() {
+        let names = ["Legit", "GitHub Desktop", "Firefox", "Gitk", "Git"];
+        assert_eq!(
+            found(&names, "git"),
+            ["Git", "Gitk", "GitHub Desktop", "Legit"]
         );
     }
 
-    // === relevance tests ===
-
     #[test]
-    fn relevance_exact_match_highest() {
-        let entry = make_entry("Firefox", "firefox");
-        assert_eq!(entry.relevance("firefox"), 300);
-        assert_eq!(entry.relevance("Firefox"), 300);
+    fn search_ignores_case_on_both_sides() {
+        for query in ["fire", "Fire", "FIREFOX"] {
+            assert_eq!(found(&["Firefox", "Chrome"], query), ["Firefox"], "{query}");
+        }
     }
 
     #[test]
-    fn relevance_prefix_beats_substring() {
-        let prefix = make_entry("Firefox", "firefox");
-        let substring = make_entry("Waterfox", "waterfox");
-        // Both contain "fox"; the prefix match must rank higher.
-        assert!(prefix.relevance("fire") > substring.relevance("fox"));
-        // A substring-only match still scores above no match.
-        assert!(substring.relevance("fox") > 0);
-    }
-
-    #[test]
-    fn relevance_prefix_match_by_length() {
-        let short = make_entry("Git", "git");
-        let long = make_entry("GitHub Desktop", "github-desktop");
-
-        let short_score = short.relevance("gi");
-        let long_score = long.relevance("gi");
-
-        assert!(short_score > long_score, "shorter name should rank higher");
-    }
-
-    #[test]
-    fn relevance_no_match_zero() {
-        let entry = make_entry("Firefox", "firefox");
-        assert_eq!(entry.relevance("chrome"), 0);
-    }
-
-    // === search tests ===
-
-    #[test]
-    fn search_returns_matches_sorted_by_relevance() {
-        let entries = vec![
-            make_entry("GitHub Desktop", "github-desktop"),
-            make_entry("Git", "git"),
-            make_entry("Gitk", "gitk"),
-        ];
-
-        let results = search(&entries, "git");
-        let names: Vec<_> = results.iter().map(|e| e.name.as_str()).collect();
-
-        // Exact match first, then by length
-        assert_eq!(names, vec!["Git", "Gitk", "GitHub Desktop"]);
-    }
-
-    #[test]
-    fn search_empty_query_returns_all() {
-        let entries = vec![
-            make_entry("Firefox", "firefox"),
-            make_entry("Chrome", "chrome"),
-        ];
-
-        let results = search(&entries, "");
-        assert_eq!(results.len(), 2);
-    }
-
-    #[test]
-    fn search_no_matches_returns_empty() {
-        let entries = vec![
-            make_entry("Firefox", "firefox"),
-            make_entry("Chrome", "chrome"),
-        ];
-
-        let results = search(&entries, "vim");
-        assert!(results.is_empty());
+    fn an_empty_search_returns_everything_and_an_absent_one_nothing() {
+        let names = ["Chrome", "Firefox"];
+        assert_eq!(found(&names, ""), names);
+        assert!(found(&names, "vim").is_empty());
     }
 
     // === discovery tests ===

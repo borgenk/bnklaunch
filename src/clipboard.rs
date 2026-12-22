@@ -310,7 +310,7 @@ impl Clipboard {
     }
 
     /// The compositor has deleted this id, so no more events can name the
-    /// source it was, and the id may be handed out again.
+    /// source it was.
     pub fn release_id(&mut self, id: u32) {
         self.retired_sources.retain(|&retired| retired != id);
     }

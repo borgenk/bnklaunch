@@ -43,7 +43,6 @@ pub mod wl_seat {
     pub const GET_POINTER: u16 = 0;
     pub const GET_KEYBOARD: u16 = 1;
     pub const EV_CAPABILITIES: u16 = 0;
-    pub const EV_NAME: u16 = 1;
     /// The version that added the release requests of the seat's devices.
     pub const VERSION_RELEASE: u32 = 3;
     /// Capability bits reported by EV_CAPABILITIES.

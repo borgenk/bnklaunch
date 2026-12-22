@@ -20,7 +20,6 @@ use crate::platform::error::{Error, Result};
 pub mod keycode {
     pub const KEY_ESC: u32 = 1;
     pub const KEY_BACKSPACE: u32 = 14;
-    pub const KEY_TAB: u32 = 15;
     pub const KEY_A: u32 = 30;
     pub const KEY_C: u32 = 46;
     pub const KEY_V: u32 = 47;

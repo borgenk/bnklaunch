@@ -110,7 +110,7 @@ struct FtBitmap {
     palette: *mut c_void,
 }
 
-/// FT_Size_Metrics: per-size layout values. ascender and descender are 26.6
+/// FT_Size_Metrics prefix up to descender: per-size layout values. ascender and descender are 26.6
 /// fixed point; descender is negative.
 #[repr(C)]
 #[allow(dead_code)]
@@ -121,8 +121,6 @@ struct FtSizeMetrics {
     y_scale: c_long,
     ascender: c_long,
     descender: c_long,
-    height: c_long,
-    max_advance: c_long,
 }
 
 /// FT_GlyphSlotRec prefix up to bitmap_top, the last field this module reads.

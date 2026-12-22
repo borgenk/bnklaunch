@@ -259,13 +259,6 @@ impl Present {
         }
     }
 
-    /// The buffer id of the frame the renderer draws into next, which is the id
-    /// the compositor names when it releases that frame.
-    #[cfg(test)]
-    pub(crate) fn current_buffer_id(&self) -> Option<u32> {
-        self.frames.get(self.current).map(|f| f.buffer_id)
-    }
-
     /// The pixels of the frame being drawn into, if it is free to draw into.
     pub fn pixels(&mut self) -> Option<&mut PixelBuffer> {
         let current = self.current;
