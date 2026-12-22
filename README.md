@@ -3,7 +3,7 @@
 [![CI](https://github.com/borgenk/bnklaunch/actions/workflows/ci.yml/badge.svg)](https://github.com/borgenk/bnklaunch/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/borgenk/bnklaunch)](https://github.com/borgenk/bnklaunch/releases/latest)
 
-A minimal Wayland application launcher written in Rust.
+A minimal Wayland application launcher.
 
 ![bnklaunch](assets/screenshot.png)
 
