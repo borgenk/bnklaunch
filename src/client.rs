@@ -192,8 +192,9 @@ pub struct Pointer {
     /// Where the button was just pressed, until the main loop takes it. Motion
     /// read in the same turn has already moved x and y on.
     pub clicked: Option<(f64, f64)>,
-    /// Set when dragging with button held (cleared by main loop)
-    pub dragging: bool,
+    /// How far a drag has got, until the main loop takes it. The release may
+    /// have been read since.
+    pub dragging: Option<(f64, f64)>,
     /// Timestamp of the last click for double-click detection
     pub last_click_time: Option<Instant>,
     /// Click count for double/triple click detection
@@ -624,17 +625,14 @@ impl Client {
                 }
                 // The release of a button still held goes to whoever has the
                 // pointer now, so the press ends here.
-                proto::wl_pointer::EV_LEAVE => {
-                    self.pointer.button_pressed = false;
-                    self.pointer.dragging = false;
-                }
+                proto::wl_pointer::EV_LEAVE => self.pointer.button_pressed = false,
                 proto::wl_pointer::EV_MOTION => {
                     let mut r = msg.reader();
                     let _time = r.u32()?;
                     self.pointer.x = r.fixed()?;
                     self.pointer.y = r.fixed()?;
                     if self.pointer.button_pressed {
-                        self.pointer.dragging = true;
+                        self.pointer.dragging = Some((self.pointer.x, self.pointer.y));
                         self.input_changed = true;
                     }
                     self.update_pointer_shape()?;
@@ -663,10 +661,11 @@ impl Client {
                             }
                             self.pointer.last_click_time = Some(now);
                             self.pointer.clicked = Some((self.pointer.x, self.pointer.y));
+                            // A drag not taken yet belongs to the press before.
+                            self.pointer.dragging = None;
                             self.input_changed = true;
                         } else {
                             self.pointer.button_pressed = false;
-                            self.pointer.dragging = false;
                         }
                     }
                 }
@@ -873,7 +872,6 @@ impl Client {
     /// A pointer drag inside the input box, to a char offset in the text.
     pub fn handle_pointer_drag(&mut self, char_offset: usize) {
         self.editor.drag(char_offset);
-        self.pointer.dragging = false;
         self.input_changed = true;
     }
 

@@ -589,24 +589,13 @@ impl Peer {
         );
     }
 
-    /// Press the button where the pointer is and move it, in one write.
-    fn press_and_move(&mut self, x: i32, y: i32) {
-        let serial = self.next_serial();
-        self.queue(
-            self.pointer,
-            proto::wl_pointer::EV_BUTTON,
-            &[
-                Arg::Uint(serial),
-                Arg::Uint(0),
-                Arg::Uint(proto::BTN_LEFT),
-                Arg::Uint(proto::wl_pointer::BUTTON_PRESSED),
-            ],
-        );
-        self.motion(x, y);
+    fn motion(&mut self, x: i32, y: i32) {
+        self.queue_motion(x, y);
+        self.flush_some();
     }
 
-    fn motion(&mut self, x: i32, y: i32) {
-        self.send(
+    fn queue_motion(&mut self, x: i32, y: i32) {
+        self.queue(
             self.pointer,
             proto::wl_pointer::EV_MOTION,
             &[Arg::Uint(0), Arg::Int(x * 256), Arg::Int(y * 256)],
@@ -626,8 +615,13 @@ impl Peer {
     }
 
     fn button(&mut self, pressed: bool) {
+        self.queue_button(pressed);
+        self.flush_some();
+    }
+
+    fn queue_button(&mut self, pressed: bool) {
         let serial = self.next_serial();
-        self.send(
+        self.queue(
             self.pointer,
             proto::wl_pointer::EV_BUTTON,
             &[
@@ -1444,7 +1438,8 @@ fn a_click_lands_on_the_row_that_was_pressed() {
         .expect("the edge between two rows");
 
     h.peer.pointer_enter(300, edge);
-    h.peer.press_and_move(300, edge + 1);
+    h.peer.queue_button(true);
+    h.peer.motion(300, edge + 1);
 
     let out = h
         .ended_within(Duration::from_secs(1))
@@ -1465,7 +1460,8 @@ fn a_drag_from_outside_the_field_selects_nothing() {
     h.tap(KEY_A);
     h.tap(KEY_B);
     h.peer.pointer_enter(5, 27);
-    h.peer.press_and_move(16, 27);
+    h.peer.queue_button(true);
+    h.peer.motion(16, 27);
     h.peer.pump_for(Duration::from_millis(30));
     h.peer.motion(17, 27);
     h.peer.pump_for(Duration::from_millis(30));
@@ -1475,4 +1471,55 @@ fn a_drag_from_outside_the_field_selects_nothing() {
     let out = h.finish().expect("the launcher did not close");
     assert_eq!(out.result, Ok(()));
     assert_eq!(out.text, "abb");
+}
+
+/// The last motion of a drag and the release often arrive together. The drag
+/// still reaches that motion, so the next letter replaces what it selected.
+#[test]
+fn a_drag_reaches_the_motion_that_came_with_the_release() {
+    if Ring::new(8).is_err() {
+        return;
+    }
+    let mut h = Harness::start("drag-release");
+    h.tap(KEY_A);
+    h.tap(KEY_B);
+    h.peer.pointer_enter(16, 27);
+    h.peer.button(true);
+    h.peer.pump_for(Duration::from_millis(30));
+    h.peer.queue_motion(300, 27);
+    h.peer.button(false);
+    h.peer.pump_for(Duration::from_millis(30));
+    h.tap(KEY_B);
+    h.peer.pump_for(Duration::from_millis(30));
+
+    let out = h.finish().expect("the launcher did not close");
+    assert_eq!(out.result, Ok(()));
+    assert_eq!(out.text, "b");
+}
+
+/// A press read together with the end of the drag before it is a click of its own:
+/// it places the caret and selects nothing.
+#[test]
+fn a_press_right_after_a_drag_starts_over() {
+    if Ring::new(8).is_err() {
+        return;
+    }
+    let mut h = Harness::start("press-after-drag");
+    h.tap(KEY_A);
+    h.tap(KEY_B);
+    h.peer.pointer_enter(16, 27);
+    h.peer.button(true);
+    // Hold it past the double click time, so the next press is a single click.
+    h.peer.pump_for(Duration::from_millis(450));
+    h.peer.queue_motion(300, 27);
+    h.peer.queue_button(false);
+    h.peer.queue_motion(16, 27);
+    h.peer.button(true);
+    h.peer.pump_for(Duration::from_millis(30));
+    h.tap(KEY_B);
+    h.peer.pump_for(Duration::from_millis(30));
+
+    let out = h.finish().expect("the launcher did not close");
+    assert_eq!(out.result, Ok(()));
+    assert_eq!(out.text, "bab");
 }

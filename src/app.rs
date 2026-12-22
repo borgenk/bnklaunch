@@ -684,18 +684,17 @@ fn handle_pointer_input(
         } else {
             // Only a press in the input box starts a selection.
             client.pointer.button_pressed = false;
-            client.pointer.dragging = false;
+            client.pointer.dragging = None;
         }
     }
 
-    let (x, y) = (client.pointer.x, client.pointer.y);
-    if client.pointer.dragging && ui::input_box_contains(x, y) {
+    if let Some((x, y)) = client.pointer.dragging.take()
+        && ui::input_box_contains(x, y)
+    {
         let text_offset_px = (x - ui::TEXT_X as f64).max(0.0) as f32;
         let char_offset =
             font.char_offset_at_x(client.editor.text(), text_offset_px, font::INPUT_SIZE);
         client.handle_pointer_drag(char_offset);
-    } else if client.pointer.dragging {
-        client.pointer.dragging = false;
     }
 }
 
