@@ -169,6 +169,25 @@ pub mod anchor {
     pub const TOP: u32 = 1;
 }
 
+// The pointer's image (cursor-shape-v1): the client names a shape and the
+// compositor draws it from the user's cursor theme.
+
+pub mod wp_cursor_shape_manager_v1 {
+    pub const GET_POINTER: u16 = 1;
+}
+
+pub mod wp_cursor_shape_device_v1 {
+    pub const SET_SHAPE: u16 = 1;
+}
+
+/// The pointer images the launcher asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum CursorShape {
+    Default = 1,
+    Text = 9,
+}
+
 // Interface names and the versions bound against them. A bind asks for a
 // version and the compositor answers with an object speaking it, so the number
 // is a promise about which requests and events exist: raise one only alongside
@@ -179,6 +198,7 @@ pub const IFACE_SHM: &str = "wl_shm";
 pub const IFACE_SEAT: &str = "wl_seat";
 pub const IFACE_LAYER_SHELL: &str = "zwlr_layer_shell_v1";
 pub const IFACE_DATA_DEVICE_MANAGER: &str = "wl_data_device_manager";
+pub const IFACE_CURSOR_SHAPE_MANAGER: &str = "wp_cursor_shape_manager_v1";
 
 pub const VERSION_COMPOSITOR: u32 = 4;
 pub const VERSION_SHM: u32 = 1;
@@ -186,3 +206,4 @@ pub const VERSION_SEAT: u32 = 5;
 /// v4 is what KeyboardInteractivity::OnDemand needs.
 pub const VERSION_LAYER_SHELL: u32 = 4;
 pub const VERSION_DATA_DEVICE_MANAGER: u32 = 3;
+pub const VERSION_CURSOR_SHAPE_MANAGER: u32 = 1;

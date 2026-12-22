@@ -9,12 +9,13 @@ use crate::platform::time::Instant;
 use crate::app::{KeyAction, key_action};
 use crate::editor::Editor;
 use crate::platform::conn::Connection;
-use crate::platform::protocol::{self as proto, KeyboardInteractivity};
+use crate::platform::protocol::{self as proto, CursorShape, KeyboardInteractivity};
 use crate::platform::wire::Arg;
 use crate::platform::wire::Message;
 use crate::platform::xkb::Xkb;
 use crate::present::{MAX_SURFACE_DIM, Present};
 use crate::shm::PixelBuffer;
+use crate::ui;
 
 /// Most recycled ids held at once.
 const MAX_IDS: usize = 256;
@@ -24,7 +25,7 @@ const CONFIGURE_GRACE_MS: u64 = 100;
 const MAX_GLOBALS: usize = 64;
 /// Byte capacity of a stored interface name. The reader hands out a borrowed
 /// str, so this bounds only what a tracked global keeps, and every name it
-/// keeps is one of the five the launcher binds.
+/// keeps is one of the six the launcher binds.
 const IFACE_CAP: usize = 64;
 
 /// Object ID allocator - starts at 2 since 1 is wl_display.
@@ -77,6 +78,7 @@ fn is_bindable_interface(iface: &str) -> bool {
         || iface == proto::IFACE_SEAT
         || iface == proto::IFACE_LAYER_SHELL
         || iface == proto::IFACE_DATA_DEVICE_MANAGER
+        || iface == proto::IFACE_CURSOR_SHAPE_MANAGER
 }
 
 /// Bound object IDs for essential interfaces.
@@ -88,6 +90,7 @@ pub struct Bindings {
     pub seat: Option<u32>,
     pub layer_shell: Option<u32>,
     pub data_device_manager: Option<u32>,
+    pub cursor_shape_manager: Option<u32>,
 }
 
 /// Keyboard state. Owns the Xkb that handles layout-aware translation;
@@ -179,6 +182,12 @@ pub struct Pointer {
     pub last_click_time: Option<Instant>,
     /// Click count for double/triple click detection
     pub click_count: u32,
+    /// Sets the pointer's image. None when the compositor lacks the protocol.
+    shape_device: Option<u32>,
+    /// Serial of the last enter, which a shape request has to name.
+    enter_serial: u32,
+    /// The image asked for since that enter.
+    shape: Option<CursorShape>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,7 +388,7 @@ impl Client {
                     let interface = r.string()?;
                     let version = r.u32()?;
                     if is_bindable_interface(interface) {
-                        // Only the five bindable names get here, and each fits.
+                        // Only the six bindable names get here, and each fits.
                         let mut stored: ArrayString<IFACE_CAP> = ArrayString::new();
                         if stored.push_str(interface).is_ok() {
                             let _ = self.globals.push(Global {
@@ -460,6 +469,15 @@ impl Client {
                             &[Arg::NewId(pointer_id)],
                         )?;
                         self.pointer.id = Some(pointer_id);
+                        if let Some(manager_id) = self.bindings.cursor_shape_manager {
+                            let device_id = self.ids.allocate();
+                            self.socket.request(
+                                manager_id,
+                                proto::wp_cursor_shape_manager_v1::GET_POINTER,
+                                &[Arg::NewId(device_id), Arg::Object(pointer_id)],
+                            )?;
+                            self.pointer.shape_device = Some(device_id);
+                        }
                     }
                     self.socket.flush()?;
                 }
@@ -568,6 +586,10 @@ impl Client {
                     let _surface = r.u32()?;
                     self.pointer.x = r.fixed()?;
                     self.pointer.y = r.fixed()?;
+                    // The image is undefined after every enter.
+                    self.pointer.enter_serial = self.last_serial;
+                    self.pointer.shape = None;
+                    self.update_pointer_shape()?;
                 }
                 proto::wl_pointer::EV_LEAVE => {}
                 proto::wl_pointer::EV_MOTION => {
@@ -579,6 +601,7 @@ impl Client {
                         self.pointer.dragging = true;
                         self.input_changed = true;
                     }
+                    self.update_pointer_shape()?;
                 }
                 proto::wl_pointer::EV_BUTTON => {
                     let mut r = msg.reader();
@@ -638,6 +661,33 @@ impl Client {
             self.present.release(&mut self.socket, msg.object)?;
         }
 
+        Ok(())
+    }
+
+    /// Ask for the image that fits where the pointer is: the text cursor over the
+    /// input field, the default elsewhere. Sent only when it changes, so motion
+    /// inside one area costs nothing.
+    fn update_pointer_shape(&mut self) -> Result<()> {
+        let Some(device_id) = self.pointer.shape_device else {
+            return Ok(());
+        };
+        let shape = if ui::input_box_contains(self.pointer.x, self.pointer.y) {
+            CursorShape::Text
+        } else {
+            CursorShape::Default
+        };
+        if self.pointer.shape == Some(shape) {
+            return Ok(());
+        }
+        self.socket.request(
+            device_id,
+            proto::wp_cursor_shape_device_v1::SET_SHAPE,
+            &[
+                Arg::Uint(self.pointer.enter_serial),
+                Arg::Uint(shape as u32),
+            ],
+        )?;
+        self.pointer.shape = Some(shape);
         Ok(())
     }
 
@@ -860,6 +910,10 @@ impl Client {
                 proto::IFACE_DATA_DEVICE_MANAGER => (
                     &mut self.bindings.data_device_manager,
                     proto::VERSION_DATA_DEVICE_MANAGER,
+                ),
+                proto::IFACE_CURSOR_SHAPE_MANAGER => (
+                    &mut self.bindings.cursor_shape_manager,
+                    proto::VERSION_CURSOR_SHAPE_MANAGER,
                 ),
                 _ => continue,
             };
@@ -1212,6 +1266,107 @@ mod tests {
         ids.recycle(a);
         assert_eq!(ids.allocate(), a);
         assert_eq!(ids.allocate(), 4);
+    }
+
+    /// A client that has bound a seat and the cursor shape manager from the
+    /// registry and got its pointer, and the id of the device that sets the
+    /// pointer's image.
+    fn pointer_client() -> (Client, Fd, u32) {
+        let (mut client, peer) = test_client();
+        client.init().expect("registry");
+        let registry = client.bindings.registry.expect("registry");
+        for (name, interface) in [
+            (1, proto::IFACE_SEAT),
+            (2, proto::IFACE_CURSOR_SHAPE_MANAGER),
+        ] {
+            let mut msg: ArrayVec<u8, MSG_BODY_CAP> = ArrayVec::new();
+            wire::encode(
+                &mut msg,
+                registry,
+                proto::wl_registry::EV_GLOBAL,
+                &[Arg::Uint(name), Arg::Str(interface), Arg::Uint(9)],
+            )
+            .expect("encode");
+            let sent = syscall::send_with_fds(peer.as_raw_fd(), &msg, &[]);
+            assert_eq!(sent as usize, msg.len());
+            client.dispatch().expect("global");
+        }
+        client.bind_globals().expect("bind");
+        let seat = client.bindings.seat.expect("seat");
+        let manager = client.bindings.cursor_shape_manager.expect("manager");
+        sent_requests(&peer);
+
+        client
+            .handle_message(event(
+                seat,
+                proto::wl_seat::EV_CAPABILITIES,
+                &[proto::wl_seat::CAP_POINTER],
+            ))
+            .expect("capabilities");
+        let pointer = client.pointer.id.expect("pointer");
+        let device = sent_requests(&peer)
+            .iter()
+            .find(|(object, opcode, _)| {
+                *object == manager && *opcode == proto::wp_cursor_shape_manager_v1::GET_POINTER
+            })
+            .map(|(_, _, body)| {
+                let mut r = wire::Reader::new(body);
+                let device = r.u32().expect("new id");
+                assert_eq!(r.u32().expect("pointer"), pointer);
+                device
+            })
+            .expect("a shape device for the pointer");
+        (client, peer, device)
+    }
+
+    /// The compositor leaves the pointer's image undefined on enter and ignores
+    /// a shape that names any serial but that enter's. So every enter asks for
+    /// one, a click in between does not change the serial, and motion asks again
+    /// only when it crosses the edge of the input field.
+    #[test]
+    fn the_pointer_image_follows_the_input_field() {
+        let (mut client, peer, device) = pointer_client();
+        let pointer = client.pointer.id.expect("pointer");
+        let at = |x: f64, y: f64| [(x * 256.0) as u32, (y * 256.0) as u32];
+        let [field_x, field_y] = at(200.0, 20.0);
+        let [row_x, row_y] = at(200.0, 80.0);
+
+        let mut shapes_after = |opcode: u16, args: &[u32]| -> Vec<(u32, u32)> {
+            client
+                .handle_message(event(pointer, opcode, args))
+                .expect("pointer event");
+            client.socket.flush().expect("flush");
+            sent_requests(&peer)
+                .iter()
+                .filter(|(object, _, _)| *object == device)
+                .map(|(_, opcode, body)| {
+                    assert_eq!(*opcode, proto::wp_cursor_shape_device_v1::SET_SHAPE);
+                    let mut r = wire::Reader::new(body);
+                    (r.u32().expect("serial"), r.u32().expect("shape"))
+                })
+                .collect()
+        };
+        let (text, default) = (CursorShape::Text as u32, CursorShape::Default as u32);
+        use proto::wl_pointer::{EV_BUTTON, EV_ENTER, EV_LEAVE, EV_MOTION};
+
+        assert_eq!(
+            shapes_after(EV_ENTER, &[5, 0, field_x, field_y]),
+            [(5, text)]
+        );
+        assert_eq!(shapes_after(EV_MOTION, &[0, field_x + 256, field_y]), []);
+        assert_eq!(shapes_after(EV_BUTTON, &[6, 0, proto::BTN_LEFT, 1]), []);
+        assert_eq!(shapes_after(EV_BUTTON, &[7, 0, proto::BTN_LEFT, 0]), []);
+        assert_eq!(
+            shapes_after(EV_MOTION, &[0, row_x, row_y]),
+            [(5, default)],
+            "crossing into the rows names the enter, not the click"
+        );
+        assert_eq!(shapes_after(EV_LEAVE, &[8, 0]), []);
+        assert_eq!(
+            shapes_after(EV_ENTER, &[9, 0, row_x, row_y]),
+            [(9, default)],
+            "the same image is asked for again on a new enter"
+        );
     }
 
     /// Opcode 0 means five different things: wl_buffer.release,
