@@ -27,7 +27,7 @@ use crate::platform::syscall::{self, Fd, RawFd};
 use crate::platform::uring::Ring;
 use crate::platform::wire::{self, Arg};
 use crate::platform::xkb::keycode::{KEY_A, KEY_BACKSPACE, KEY_C, KEY_ENTER, KEY_RIGHT, KEY_V};
-use crate::ui::Theme;
+use crate::ui::{self, Theme};
 
 const FIXTURE_FONT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test-font.ttf");
 
@@ -176,10 +176,16 @@ impl Peer {
 
     /// Queue an event behind whatever is already queued, and send what fits.
     fn send(&mut self, object: u32, opcode: u16, args: &[Arg]) {
+        self.queue(object, opcode, args);
+        self.flush_some();
+    }
+
+    /// Queue an event without sending it, so it goes out in one write with the
+    /// next.
+    fn queue(&mut self, object: u32, opcode: u16, args: &[Arg]) {
         let mut msg: ArrayVec<u8, 4096> = ArrayVec::new();
         wire::encode(&mut msg, object, opcode, args).expect("event");
         self.outbox.extend_from_slice(msg.as_slice());
-        self.flush_some();
     }
 
     /// An event carrying one fd. Everything queued goes first, so the fd rides
@@ -583,6 +589,22 @@ impl Peer {
         );
     }
 
+    /// Press the button where the pointer is and move it, in one write.
+    fn press_and_move(&mut self, x: i32, y: i32) {
+        let serial = self.next_serial();
+        self.queue(
+            self.pointer,
+            proto::wl_pointer::EV_BUTTON,
+            &[
+                Arg::Uint(serial),
+                Arg::Uint(0),
+                Arg::Uint(proto::BTN_LEFT),
+                Arg::Uint(proto::wl_pointer::BUTTON_PRESSED),
+            ],
+        );
+        self.motion(x, y);
+    }
+
     fn motion(&mut self, x: i32, y: i32) {
         self.send(
             self.pointer,
@@ -665,6 +687,8 @@ struct Outcome {
     text: String,
     /// Whether it ended on a launch.
     launch: bool,
+    /// The row that was selected.
+    selected: usize,
 }
 
 /// The launcher on one end of a socketpair and the fake compositor on the
@@ -714,12 +738,14 @@ impl Harness {
                             result,
                             text: client.editor.text_owned().as_str().to_string(),
                             launch: client.pending_action == PendingAction::Launch,
+                            selected: state.selected,
                         }
                     }
                     Err(e) => Outcome {
                         result: Err(e.to_string()),
                         text: String::new(),
                         launch: false,
+                        selected: 0,
                     },
                 };
                 let _ = tx.send(outcome);
@@ -1401,4 +1427,52 @@ fn a_press_ends_when_the_pointer_leaves() {
     let out = h.finish().expect("the launcher did not close");
     assert_eq!(out.result, Ok(()));
     assert_eq!(out.text, "bab");
+}
+
+/// A press on the last line of a row launches that row, also when the pointer has
+/// moved into the next one by the time the launcher reads both events.
+#[test]
+fn a_click_lands_on_the_row_that_was_pressed() {
+    if Ring::new(8).is_err() {
+        return;
+    }
+    let mut h = Harness::start("click-row");
+    h.tap_to_frame(KEY_A, Duration::from_secs(1));
+    let row_at = |y: i32| ui::row_at(300.0, f64::from(y), 12, Theme::DEFAULT.rows);
+    let edge = (0..600)
+        .find(|&y| row_at(y) == Some(1) && row_at(y + 1) == Some(2))
+        .expect("the edge between two rows");
+
+    h.peer.pointer_enter(300, edge);
+    h.peer.press_and_move(300, edge + 1);
+
+    let out = h
+        .ended_within(Duration::from_secs(1))
+        .expect("the click launched nothing");
+    assert_eq!(out.result, Ok(()));
+    assert!(out.launch);
+    assert_eq!(out.selected, 1);
+}
+
+/// A press beside the text is not a click in it, so dragging from there into the
+/// text selects nothing, and the next letter is added at the caret.
+#[test]
+fn a_drag_from_outside_the_field_selects_nothing() {
+    if Ring::new(8).is_err() {
+        return;
+    }
+    let mut h = Harness::start("drag-outside");
+    h.tap(KEY_A);
+    h.tap(KEY_B);
+    h.peer.pointer_enter(5, 27);
+    h.peer.press_and_move(16, 27);
+    h.peer.pump_for(Duration::from_millis(30));
+    h.peer.motion(17, 27);
+    h.peer.pump_for(Duration::from_millis(30));
+    h.tap(KEY_B);
+    h.peer.pump_for(Duration::from_millis(30));
+
+    let out = h.finish().expect("the launcher did not close");
+    assert_eq!(out.result, Ok(()));
+    assert_eq!(out.text, "abb");
 }

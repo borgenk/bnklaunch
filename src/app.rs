@@ -665,37 +665,32 @@ fn handle_pointer_input(
     total_rows: usize,
     rows: ui::Rows,
 ) {
-    let px = client.pointer.x;
-    let py = client.pointer.y;
-
-    // A click on a result row selects it and ends the loop on a launch, which
-    // is where Enter arrives too. Clearing the redraw flag on the way out keeps
-    // the last pass from resizing a window that is about to go away.
-    if client.pointer.clicked
-        && let Some(row) = ui::row_at(px, py, total_rows, rows)
-    {
-        *selected = row;
-        client.pointer.clicked = false;
-        client.input_changed = false;
-        client.pending_action = PendingAction::Launch;
-        client.running = false;
-        return;
+    if let Some((x, y)) = client.pointer.clicked.take() {
+        // A click on a result row selects it and ends the loop on a launch, which
+        // is where Enter arrives too. Clearing the redraw flag on the way out keeps
+        // the last pass from resizing a window that is about to go away.
+        if let Some(row) = ui::row_at(x, y, total_rows, rows) {
+            *selected = row;
+            client.input_changed = false;
+            client.pending_action = PendingAction::Launch;
+            client.running = false;
+            return;
+        }
+        if ui::input_box_contains(x, y) {
+            let text_offset_px = (x - ui::TEXT_X as f64).max(0.0) as f32;
+            let char_offset =
+                font.char_offset_at_x(client.editor.text(), text_offset_px, font::INPUT_SIZE);
+            client.handle_pointer_click(char_offset);
+        } else {
+            // Only a press in the input box starts a selection.
+            client.pointer.button_pressed = false;
+            client.pointer.dragging = false;
+        }
     }
 
-    let in_input_box = ui::input_box_contains(px, py);
-
-    if client.pointer.clicked && in_input_box {
-        let text_offset_px = (px - ui::TEXT_X as f64).max(0.0) as f32;
-        let char_offset =
-            font.char_offset_at_x(client.editor.text(), text_offset_px, font::INPUT_SIZE);
-        client.handle_pointer_click(char_offset);
-    } else if client.pointer.clicked {
-        // Click outside input box: clear click flag
-        client.pointer.clicked = false;
-    }
-
-    if client.pointer.dragging && in_input_box {
-        let text_offset_px = (px - ui::TEXT_X as f64).max(0.0) as f32;
+    let (x, y) = (client.pointer.x, client.pointer.y);
+    if client.pointer.dragging && ui::input_box_contains(x, y) {
+        let text_offset_px = (x - ui::TEXT_X as f64).max(0.0) as f32;
         let char_offset =
             font.char_offset_at_x(client.editor.text(), text_offset_px, font::INPUT_SIZE);
         client.handle_pointer_drag(char_offset);

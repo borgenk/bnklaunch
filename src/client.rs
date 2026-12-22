@@ -189,8 +189,9 @@ pub struct Pointer {
     pub x: f64,
     pub y: f64,
     pub button_pressed: bool,
-    /// Set when a click just happened (cleared by main loop)
-    pub clicked: bool,
+    /// Where the button was just pressed, until the main loop takes it. Motion
+    /// read in the same turn has already moved x and y on.
+    pub clicked: Option<(f64, f64)>,
     /// Set when dragging with button held (cleared by main loop)
     pub dragging: bool,
     /// Timestamp of the last click for double-click detection
@@ -661,7 +662,7 @@ impl Client {
                                 self.pointer.click_count = 1;
                             }
                             self.pointer.last_click_time = Some(now);
-                            self.pointer.clicked = true;
+                            self.pointer.clicked = Some((self.pointer.x, self.pointer.y));
                             self.input_changed = true;
                         } else {
                             self.pointer.button_pressed = false;
@@ -866,7 +867,6 @@ impl Client {
     /// A pointer click inside the input box, at a char offset in the text.
     pub fn handle_pointer_click(&mut self, char_offset: usize) {
         self.editor.click(char_offset, self.pointer.click_count);
-        self.pointer.clicked = false;
         self.input_changed = true;
     }
 
@@ -1447,7 +1447,7 @@ mod tests {
         client
             .handle_message(event(pointer, proto::wl_pointer::EV_BUTTON, &press))
             .expect("press");
-        assert!(client.pointer.clicked);
+        assert_eq!(client.pointer.clicked, Some((1.0, 1.0)));
     }
 
     /// A keyboard that goes away releases its object and ends the repeat of the
