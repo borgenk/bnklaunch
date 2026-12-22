@@ -11,9 +11,9 @@ use crate::platform::error::{Error, Result};
 use crate::platform::freetype;
 use crate::platform::fs::ScanPath;
 use crate::platform::paged::PagedVec;
-use crate::platform::syscall::{self, AT_FDCWD, DT_DIR, DT_LNK, DT_REG, Fd, O_RDONLY};
+use crate::platform::syscall::{self, AT_FDCWD, DT_DIR, DT_LNK, DT_REG, ENOENT, Fd, O_RDONLY};
 use crate::platform::{env, fs};
-use crate::shm;
+use crate::{cache, fontpath, shm};
 
 /// Font sizes for UI elements.
 pub const INPUT_SIZE: f32 = 20.0;
@@ -208,54 +208,34 @@ fn font_roots(in_flatpak: bool, home: Option<&str>) -> ArrayVec<ScanPath, MAX_FO
 impl Font {
     /// Load the best available system font.
     pub fn load() -> Result<Self> {
-        // Each directory tree is walked once, checking every file against the
-        // whole preference list. A font tree runs to hundreds of files across
-        // dozens of subdirectories, so walking it per name is the expensive way
-        // to ask the same question.
-        //
-        // The walk does not stop at the first top choice. Whether a file is a
-        // font this can render is only known once FreeType has parsed it and
-        // every UI size has been set on it, which happens below; a corrupt or
-        // bitmap-only DejaVuSans.ttf must leave the fallbacks still collected.
-        let mut hits: FontHits = core::array::from_fn(|_| ArrayVec::new());
-        for dir in font_roots(env::in_flatpak(), env::var("HOME")).iter() {
-            if fs::is_dir(dir) {
-                collect_fonts(dir, &mut hits);
-            }
-        }
-
-        // Preference order, and within a name the order the roots were walked.
-        // A file that does not load falls through to the next candidate, so one
-        // broken font cannot leave the launcher with none.
-        for slot in hits.iter() {
-            for path in slot.iter() {
-                if let Ok(font) = Self::from_path(path) {
-                    return Ok(font);
-                }
-            }
-        }
-
-        Err(Error::msg(
-            "no suitable system font found (install dejavu, noto, or liberation fonts)",
-        ))
+        let roots = font_roots(env::in_flatpak(), env::var("HOME"));
+        Self::load_from(&roots, cache::path_of("font.bin").as_deref())
     }
 
+    /// Load the best font under roots: the one the record names while nothing it
+    /// depends on has changed, and otherwise the one a walk finds.
+    fn load_from(roots: &[ScanPath], record: Option<&str>) -> Result<Self> {
+        let start = fontpath::Fingerprint::new(&PREFERRED_FONTS, roots);
+        let recorded = record
+            .and_then(|r| fontpath::recall(r, start))
+            .and_then(|path| load_face(&path).ok());
+        Self::new(match recorded {
+            Some(face) => face,
+            None => walk(roots, start, record)?,
+        })
+    }
+
+    /// Load the font at a path, for the tests that draw with the fixture font.
+    #[cfg(test)]
     pub(crate) fn from_path(path: &str) -> Result<Self> {
-        let (ptr, len) = mmap_file(path)?;
-        // Face takes ownership of the mapping and unmaps it on drop.
-        let face = freetype::Face::from_mmap(ptr, len)?;
-        let font = Self {
+        Self::new(load_face(path)?)
+    }
+
+    fn new(face: freetype::Face) -> Result<Self> {
+        Ok(Self {
             face,
             cache: RefCell::new(GlyphCache::new()?),
-        };
-        // Confirm the face can be set to every UI size now. The layout and
-        // render paths set the size but cannot surface a failure, so a face
-        // that rejects one of these sizes (a bitmap strike font missing it) is
-        // skipped here rather than later rendering at a stale, wrong size.
-        for size in [INPUT_SIZE, NAME_SIZE, SUBTITLE_SIZE] {
-            font.face.set_pixel_size(pixel_size(size))?;
-        }
-        Ok(font)
+        })
     }
 
     /// Render text onto a pixel buffer with alpha blending.
@@ -274,7 +254,7 @@ impl Font {
         size: f32,
     ) -> u32 {
         let px = pixel_size(size);
-        // from_path validated every UI size, so this cannot fail for the sizes
+        // load_face validated every UI size, so this cannot fail for the sizes
         // the caller passes; the same holds at the other set_pixel_size sites.
         let _ = self.face.set_pixel_size(px);
         let (ascent, _descent) = self.face.line_metrics();
@@ -420,29 +400,94 @@ fn blit_coverage(
     }
 }
 
+/// Walk the roots for the best font and record which one it was. Out of line
+/// because its frame is large, and a function's whole frame is paged in on
+/// entry: a start the record answers does not pay for it.
+#[inline(never)]
+fn walk(
+    roots: &[ScanPath],
+    start: fontpath::Fingerprint,
+    record: Option<&str>,
+) -> Result<freetype::Face> {
+    // Each directory tree is walked once, checking every file against the
+    // whole preference list. A font tree runs to hundreds of files across
+    // dozens of subdirectories, so walking it per name is the expensive way
+    // to ask the same question.
+    //
+    // The walk does not stop at the first top choice. Whether a file is a
+    // font this can render is only known once FreeType has parsed it and
+    // every UI size has been set on it, which happens below; a corrupt or
+    // bitmap-only DejaVuSans.ttf must leave the fallbacks still collected.
+    let mut hits: FontHits = core::array::from_fn(|_| ArrayVec::new());
+    let mut walk = fontpath::Walk::new(start);
+    for dir in roots {
+        collect_fonts(dir, &mut hits, &mut walk);
+    }
+
+    // Preference order, and within a name the order the roots were walked.
+    // A file that does not load falls through to the next candidate, so one
+    // broken font cannot leave the launcher with none.
+    for (passed_over, path) in hits.iter().flat_map(|slot| slot.iter()).enumerate() {
+        if let Ok(face) = load_face(path) {
+            // Repairing a broken file in place changes no directory, so a
+            // choice made by passing one over is not recorded. A record that
+            // cannot be written costs the next start a walk, nothing more.
+            if passed_over == 0
+                && let Some(record) = record
+            {
+                let _ = walk.save(record, path);
+            }
+            return Ok(face);
+        }
+    }
+
+    Err(Error::msg(
+        "no suitable system font found (install dejavu, noto, or liberation fonts)",
+    ))
+}
+
+/// Open a font file and confirm it can be drawn at every UI size. The layout and
+/// render paths set the size but cannot surface a failure, so a face that
+/// rejects one (a bitmap strike font missing it) is refused here.
+fn load_face(path: &str) -> Result<freetype::Face> {
+    let (ptr, len) = mmap_file(path)?;
+    // Face takes ownership of the mapping and unmaps it on drop.
+    let face = freetype::Face::from_mmap(ptr, len)?;
+    for size in [INPUT_SIZE, NAME_SIZE, SUBTITLE_SIZE] {
+        face.set_pixel_size(pixel_size(size))?;
+    }
+    Ok(face)
+}
+
 /// Walk a directory tree, recording every preferred name it holds against that
 /// name's rank. A symlinked directory is not descended into, which breaks any
 /// symlink cycle. A name whose slots are already full keeps the paths it has,
-/// which are the ones found earliest and so in the highest-priority root.
-fn collect_fonts(dir: &str, hits: &mut FontHits) {
-    let Ok(mut rd) = fs::ReadDir::open(dir) else {
-        return;
-    };
-    let _ = rd.for_each(|name, d_type| {
-        let Some(path) = fs::join(dir, name) else {
-            return;
-        };
-        let is_directory = match d_type {
-            DT_DIR => true,
-            DT_REG | DT_LNK => false,
-            _ => fs::is_dir_nofollow(&path),
-        };
-        if is_directory {
-            collect_fonts(&path, hits);
-        } else if let Some(rank) = PREFERRED_FONTS.iter().position(|f| *f == name) {
-            let _ = hits[rank].push(path);
-        }
+/// which are the ones found earliest and so in the highest-priority root. Every
+/// directory is taken down in walk, along with whether it could be listed.
+fn collect_fonts(dir: &str, hits: &mut FontHits, walk: &mut fontpath::Walk) {
+    walk.visit(dir);
+    let listed = fs::ReadDir::open(dir).and_then(|mut rd| {
+        rd.for_each(|name, d_type| {
+            let Some(path) = fs::join(dir, name) else {
+                return;
+            };
+            let is_directory = match d_type {
+                DT_DIR => true,
+                DT_REG | DT_LNK => false,
+                _ => fs::is_dir_nofollow(&path),
+            };
+            if is_directory {
+                collect_fonts(&path, hits, walk);
+            } else if let Some(rank) = PREFERRED_FONTS.iter().position(|f| *f == name) {
+                let _ = hits[rank].push(path);
+            }
+        })
     });
+    // A missing root holds no fonts, which is an answer. Any other failure
+    // leaves fonts unseen.
+    if listed.is_err_and(|e| e != Error::from_errno(ENOENT)) {
+        walk.unlisted();
+    }
 }
 
 /// Map a font file read-only and return the mapping pointer and length. Font
@@ -517,8 +562,9 @@ mod tests {
         std::fs::write(format!("{base}/user/{last}"), b"").expect("write last choice");
 
         let mut hits: FontHits = core::array::from_fn(|_| ArrayVec::new());
-        collect_fonts(&format!("{base}/sys"), &mut hits);
-        collect_fonts(&format!("{base}/user"), &mut hits);
+        let mut walk = fontpath::Walk::new(fontpath::Fingerprint::new(&[], &[]));
+        collect_fonts(&format!("{base}/sys"), &mut hits, &mut walk);
+        collect_fonts(&format!("{base}/user"), &mut hits, &mut walk);
         assert!(
             hits[0]
                 .first()
@@ -538,49 +584,234 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A broken top choice must not cost the launcher its font. The first
-    /// candidate here is a file that is not a font at all; loading has to fall
-    /// through to the real one behind it.
-    #[test]
-    fn a_top_choice_that_does_not_load_falls_through_to_the_next() {
-        let base = format!(
-            "{}/bnk_fonts_broken_{}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(format!("{base}/sys")).expect("dir");
-        std::fs::create_dir_all(format!("{base}/user")).expect("dir");
-        // Rank 0 is bytes FreeType will refuse, in the root walked first; rank 1
-        // is the real fixture, in the root walked second. A scan that stopped at
-        // the top choice would never reach the second root at all.
-        std::fs::write(format!("{base}/sys/{}", PREFERRED_FONTS[0]), b"not a font")
-            .expect("write broken");
-        std::fs::copy(FIXTURE, format!("{base}/user/{}", PREFERRED_FONTS[1]))
-            .expect("copy fixture");
+    /// Font roots of a test's own, and the record a load of them keeps.
+    struct Tree {
+        base: String,
+        roots: Vec<ScanPath>,
+        record: String,
+    }
 
-        let mut hits: FontHits = core::array::from_fn(|_| ArrayVec::new());
-        collect_fonts(&format!("{base}/sys"), &mut hits);
-        collect_fonts(&format!("{base}/user"), &mut hits);
-        assert_eq!(hits[0].len(), 1, "the broken top choice was collected");
-        assert_eq!(hits[1].len(), 1, "and so was the one behind it");
-
-        // The same order load() tries them in.
-        let mut loaded = None;
-        for slot in hits.iter() {
-            for path in slot.iter() {
-                if let Ok(font) = Font::from_path(path) {
-                    loaded = Some(font);
-                    break;
-                }
+    impl Tree {
+        /// Two roots, sys walked before user. Only sys exists, with one
+        /// directory inside.
+        fn new(tag: &str) -> Self {
+            let base = format!(
+                "{}/bnk_fonts_{tag}_{}",
+                std::env::temp_dir().display(),
+                std::process::id()
+            );
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(format!("{base}/sys/vendor")).expect("dirs");
+            let roots = ["sys", "user"]
+                .map(|root| fs::join(&base, root).expect("root"))
+                .to_vec();
+            let record = format!("{base}/cache/font.bin");
+            Self {
+                base,
+                roots,
+                record,
             }
         }
-        assert!(
-            loaded.is_some(),
-            "a broken first candidate must not sink the load"
-        );
 
-        let _ = std::fs::remove_dir_all(&base);
+        fn path(&self, name: &str) -> String {
+            format!("{}/{name}", self.base)
+        }
+
+        /// Put a font that loads at a path under the base.
+        fn font(&self, name: &str) -> String {
+            let path = self.path(name);
+            std::fs::copy(FIXTURE, &path).expect("copy fixture");
+            path
+        }
+
+        fn load(&self) -> Result<Font> {
+            Font::load_from(&self.roots, Some(&self.record))
+        }
+
+        /// The font a start would take from the record without a walk.
+        fn recorded(&self) -> Option<String> {
+            let start = fontpath::Fingerprint::new(&PREFERRED_FONTS, &self.roots);
+            fontpath::recall(&self.record, start).map(|p| p.as_str().to_string())
+        }
+
+        /// Wait until a change is certain to carry a later time than what is
+        /// already there. Some kernels stamp files from a clock that moves only
+        /// every few milliseconds.
+        fn let_the_clock_move(&self) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// A broken top choice must not cost the launcher its font. The first
+    /// candidate here is a file that is not a font at all; loading has to fall
+    /// through to the real one behind it. The choice is not recorded: repairing
+    /// the first one in place changes no directory, and it is the one to use
+    /// from then on.
+    #[test]
+    fn a_top_choice_that_does_not_load_falls_through_to_the_next() {
+        let tree = Tree::new("broken");
+        let top = tree.path(&format!("sys/{}", PREFERRED_FONTS[0]));
+        std::fs::write(&top, b"not a font").expect("write broken");
+        // In the root walked second, so a walk that stopped at the top choice
+        // would never reach it.
+        std::fs::create_dir(tree.path("user")).expect("dir");
+        tree.font(&format!("user/{}", PREFERRED_FONTS[1]));
+
+        tree.load().expect("the font behind the broken one");
+        assert_eq!(tree.recorded(), None);
+
+        tree.font(&format!("sys/{}", PREFERRED_FONTS[0]));
+        tree.load().expect("the repaired font");
+        assert_eq!(tree.recorded(), Some(top));
+    }
+
+    /// The record alone is enough to load a font. The one it names here sits
+    /// outside the roots, where no walk would find it.
+    #[test]
+    fn a_load_takes_the_recorded_font_without_a_walk() {
+        let tree = Tree::new("recorded");
+        assert!(tree.load().is_err(), "there is no font to walk to");
+
+        let mut walk =
+            fontpath::Walk::new(fontpath::Fingerprint::new(&PREFERRED_FONTS, &tree.roots));
+        for dir in ["sys", "sys/vendor", "user"] {
+            walk.visit(&tree.path(dir));
+        }
+        walk.save(&tree.record, FIXTURE).expect("save");
+        tree.load().expect("the recorded font");
+    }
+
+    /// Whatever changes which font a walk would choose has to reach the next
+    /// load, wherever in the trees it happens.
+    #[test]
+    fn a_change_to_any_font_directory_is_noticed() {
+        let tree = Tree::new("changes");
+        let mut expected = tree.font(&format!("sys/vendor/{}", PREFERRED_FONTS[5]));
+        let settle = |expected: &str, what: &str| {
+            assert_eq!(tree.recorded(), None, "{what} went unnoticed");
+            tree.load().expect(what);
+            assert_eq!(tree.recorded().as_deref(), Some(expected), "{what}");
+            tree.let_the_clock_move();
+        };
+        settle(&expected, "the first load");
+
+        // The directory holds as many names as before, so its size can stay put.
+        let renamed = tree.path(&format!("sys/vendor/{}", PREFERRED_FONTS[4]));
+        std::fs::rename(&expected, &renamed).expect("rename");
+        expected = renamed;
+        settle(&expected, "a font being renamed");
+
+        expected = tree.font(&format!("sys/vendor/{}", PREFERRED_FONTS[3]));
+        settle(&expected, "a font in a directory below a root");
+
+        std::fs::create_dir(tree.path("sys/new")).expect("dir");
+        expected = tree.font(&format!("sys/new/{}", PREFERRED_FONTS[2]));
+        settle(&expected, "a font in a new directory");
+
+        std::fs::create_dir(tree.path("user")).expect("dir");
+        expected = tree.font(&format!("user/{}", PREFERRED_FONTS[1]));
+        settle(&expected, "a font in a root that did not exist");
+
+        std::fs::remove_file(&expected).expect("remove");
+        expected = tree.path(&format!("sys/new/{}", PREFERRED_FONTS[2]));
+        settle(&expected, "the chosen font being removed");
+
+        std::fs::remove_dir_all(tree.path("sys/new")).expect("remove dir");
+        expected = tree.path(&format!("sys/vendor/{}", PREFERRED_FONTS[3]));
+        settle(&expected, "the chosen font's directory being removed");
+    }
+
+    /// A record answers for the roots and the preference list it was made with.
+    #[test]
+    fn a_record_for_other_roots_or_names_is_not_used() {
+        let tree = Tree::new("other");
+        tree.font(&format!("sys/{}", PREFERRED_FONTS[1]));
+        tree.load().expect("load");
+        assert!(tree.recorded().is_some());
+
+        let recall = |names: &[&str], roots: &[ScanPath]| {
+            fontpath::recall(&tree.record, fontpath::Fingerprint::new(names, roots))
+        };
+        assert!(recall(&PREFERRED_FONTS, &tree.roots[..1]).is_none());
+        assert!(recall(&PREFERRED_FONTS[1..], &tree.roots).is_none());
+    }
+
+    /// The recorded font can go bad without any directory changing.
+    #[test]
+    fn a_recorded_font_that_stops_loading_is_passed_over() {
+        let tree = Tree::new("overwritten");
+        let top = tree.font(&format!("sys/{}", PREFERRED_FONTS[0]));
+        tree.font(&format!("sys/{}", PREFERRED_FONTS[1]));
+        tree.load().expect("load");
+
+        std::fs::write(&top, b"not a font").expect("overwrite in place");
+        assert_eq!(tree.recorded(), Some(top), "no directory changed");
+        tree.load().expect("the font behind it");
+    }
+
+    /// A damaged record is no answer, whichever byte the damage is in.
+    #[test]
+    fn a_damaged_record_is_not_used() {
+        let tree = Tree::new("damaged");
+        let font = tree.font(&format!("sys/{}", PREFERRED_FONTS[0]));
+        tree.load().expect("load");
+        let good = std::fs::read(&tree.record).expect("read record");
+
+        // The last byte only ends the last path, which is whole without it.
+        for len in 0..good.len() - 1 {
+            std::fs::write(&tree.record, &good[..len]).expect("write");
+            assert_eq!(tree.recorded(), None, "cut to {len} bytes");
+        }
+        for at in 0..good.len() {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            std::fs::write(&tree.record, &bad).expect("write");
+            assert_eq!(tree.recorded(), None, "damaged at byte {at}");
+        }
+        std::fs::write(&tree.record, &good).expect("write");
+        assert_eq!(tree.recorded(), Some(font));
+    }
+
+    /// A directory that cannot be listed now may be listed next time without
+    /// having changed, so a choice made without it is not recorded.
+    #[test]
+    fn a_walk_past_a_directory_it_could_not_list_is_not_recorded() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = Tree::new("locked");
+        tree.font(&format!("sys/{}", PREFERRED_FONTS[1]));
+        tree.font(&format!("sys/vendor/{}", PREFERRED_FONTS[0]));
+        let vendor = tree.path("sys/vendor");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(mode)).expect("chmod")
+        };
+
+        set_mode(0o000);
+        // Root lists any directory, and then there is nothing to test.
+        let locked = std::fs::read_dir(&vendor).is_err();
+        let loaded = tree.load();
+        let recorded = tree.recorded();
+        set_mode(0o755);
+        loaded.expect("the font that can be reached");
+        assert!(!locked || recorded.is_none(), "recorded {recorded:?}");
+    }
+
+    /// A record that left directories out would not notice a change to them.
+    #[test]
+    fn a_walk_through_too_many_directories_is_not_recorded() {
+        let tree = Tree::new("many");
+        tree.font(&format!("sys/{}", PREFERRED_FONTS[0]));
+        for i in 0..100 {
+            let name = format!("sys/{i:0>200}");
+            std::fs::create_dir(tree.path(&name)).expect("dir");
+        }
+        tree.load().expect("load");
+        assert!(!std::path::Path::new(&tree.record).exists());
     }
 
     #[test]

@@ -12,7 +12,16 @@ pub fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
 /// The 64-bit FNV-1a hash of bytes: a fingerprint that changes when they do,
 /// not a defence against anyone choosing them.
 pub fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| {
+    fnv1a_extend(FNV1A_START, bytes)
+}
+
+/// The hash of no bytes at all, which fnv1a_extend builds on.
+pub const FNV1A_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Carry a hash on over more bytes: the hash of two pieces taken in turn is the
+/// hash of the two joined.
+pub fn fnv1a_extend(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &b| {
         (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
 }
@@ -67,6 +76,16 @@ mod tests {
         let mut buf = vec![b'x'; 5000];
         buf[4097] = b'\n';
         assert_eq!(find_byte(&buf, b'\n'), Some(4097));
+    }
+
+    /// Fingerprints on disk are made of these, so the values are fixed. The
+    /// expected ones are the published FNV-1a test vectors.
+    #[test]
+    fn fnv1a_matches_the_published_vectors_whole_or_in_pieces() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(fnv1a_extend(fnv1a(b"foo"), b"bar"), fnv1a(b"foobar"));
     }
 
     #[test]

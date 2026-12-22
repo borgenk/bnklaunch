@@ -368,8 +368,9 @@ pub struct stat_timespec {
 }
 
 /// The x86_64 struct stat filled by newfstatat and fstat. st_mode (the file
-/// kind), st_mtime (the cache fingerprint), and st_size (a mapping's length)
-/// are read; the rest is laid out to match the kernel ABI.
+/// kind), st_mtime (the cache fingerprint), st_size (a mapping's length), and
+/// st_ino and st_ctime (a directory's state) are read; the rest is laid out to
+/// match the kernel ABI.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct stat {

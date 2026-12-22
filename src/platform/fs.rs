@@ -95,6 +95,20 @@ pub fn write_all(fd: RawFd, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Write a file whole, creating its parent directories. The data goes to a
+/// temp file that is renamed over the target, so a crash leaves the old one.
+pub fn replace_file(path: &str, data: &[u8]) -> Result<()> {
+    if let Some((parent, _)) = path.rsplit_once('/') {
+        mkdir_p(parent)?;
+    }
+    let mut tmp = ScanPath::new();
+    tmp.push_str(path)
+        .and_then(|_| tmp.push_str(".tmp"))
+        .map_err(|_| Error::msg("path too long"))?;
+    write_file(&tmp, data)?;
+    rename(&tmp, path)
+}
+
 /// Rename a file (atomic within a filesystem).
 pub fn rename(from: &str, to: &str) -> Result<()> {
     let f = cpath(from)?;
@@ -170,6 +184,23 @@ pub fn mtime_nanos(path: &str) -> Option<u64> {
     let st = stat_path(path, 0)?;
     let secs = (st.st_mtime.tv_sec as u64).checked_mul(1_000_000_000)?;
     Some(secs.wrapping_add(st.st_mtime.tv_nsec as u64))
+}
+
+/// Numbers that tell one state of a directory from another: its inode, its size,
+/// and when it was last changed. None when the path does not resolve.
+///
+/// The change time is the kernel's own, which nothing can set back the way an
+/// unpacked archive sets back a modification time. The size and the inode are
+/// for the systems that ship as an image, where every directory carries the same
+/// time.
+pub fn dir_state(path: &str) -> Option<[u64; 4]> {
+    let st = stat_path(path, 0)?;
+    Some([
+        st.st_ino,
+        st.st_size as u64,
+        st.st_ctime.tv_sec as u64,
+        st.st_ctime.tv_nsec as u64,
+    ])
 }
 
 /// Byte offset of d_name within a linux_dirent64 record (the fixed header is

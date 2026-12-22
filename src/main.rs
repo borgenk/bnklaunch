@@ -12,6 +12,7 @@ mod desktop;
 mod dev;
 mod editor;
 mod font;
+mod fontpath;
 mod instance;
 mod launch;
 mod platform;

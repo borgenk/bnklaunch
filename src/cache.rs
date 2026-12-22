@@ -71,16 +71,22 @@ pub struct Cached {
     pub recents_offset: u64,
 }
 
-fn cache_path() -> Option<ArrayString<{ fs::PATH_CAP }>> {
-    let mut p: ArrayString<{ fs::PATH_CAP }> = ArrayString::new();
+/// Where a cache file of this name lives, or None without a home to put it in.
+pub(crate) fn path_of(name: &str) -> Option<fs::ScanPath> {
+    let mut p = fs::ScanPath::new();
     if let Some(dir) = env::var("XDG_CACHE_HOME") {
         p.push_str(dir).ok()?;
     } else {
         p.push_str(env::var("HOME")?).ok()?;
         p.push_str("/.cache").ok()?;
     }
-    p.push_str("/bnklaunch/apps.bin").ok()?;
+    p.push_str("/bnklaunch/").ok()?;
+    p.push_str(name).ok()?;
     Some(p)
+}
+
+fn cache_path() -> Option<fs::ScanPath> {
+    path_of("apps.bin")
 }
 
 /// Load the cache. Returns None when it is missing or the header or entries fail
@@ -118,19 +124,8 @@ fn save_to(
     fingerprint: u64,
     recents: &[ArrayString<NAME_CAP>],
 ) -> Result<u64> {
-    // Create the parent directory (everything up to the last separator).
-    if let Some((parent, _)) = path.rsplit_once('/') {
-        fs::mkdir_p(parent)?;
-    }
     let (bytes, recents_offset) = encode(entries, fingerprint, recents)?;
-    // Write to a temp file and rename over the target so a crash leaves the old
-    // cache intact.
-    let mut tmp: ArrayString<{ fs::PATH_CAP }> = ArrayString::new();
-    tmp.push_str(path)
-        .and_then(|_| tmp.push_str(".tmp"))
-        .map_err(|_| Error::msg("path too long"))?;
-    fs::write_file(&tmp, &bytes)?;
-    fs::rename(&tmp, path)?;
+    fs::replace_file(path, &bytes)?;
     Ok(recents_offset)
 }
 
