@@ -464,6 +464,10 @@ fn walk(
 /// render paths set the size but cannot surface a failure, so a face that
 /// rejects one (a bitmap strike font missing it) is refused here.
 fn load_face(path: &str) -> Result<freetype::Face> {
+    // Opening a named pipe waits for a writer, which would hang the start.
+    if !fs::is_file(path) {
+        return Err(Error::msg("font is not a regular file"));
+    }
     let face = freetype::Face::open(path)?;
     for size in [INPUT_SIZE, NAME_SIZE, SUBTITLE_SIZE] {
         face.set_pixel_size(pixel_size(size))?;
@@ -646,6 +650,24 @@ mod tests {
         tree.font(&format!("sys/{}", PREFERRED_FONTS[0]));
         tree.load().expect("the repaired font");
         assert_eq!(tree.recorded(), Some(top));
+    }
+
+    /// Opening a named pipe waits for a writer that never comes, so one under a
+    /// preferred name has to be passed over unopened. The load runs on a thread
+    /// of its own, so a hang fails the test instead of stopping the suite.
+    #[test]
+    fn a_named_pipe_is_passed_over() {
+        let tree = Tree::new("pipe");
+        let pipe = tree.path(&format!("sys/{}", PREFERRED_FONTS[0]));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("run mkfifo").success());
+        tree.font(&format!("sys/{}", PREFERRED_FONTS[1]));
+
+        let (roots, record) = (tree.roots.clone(), tree.record.clone());
+        let (done, loaded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(Font::load_from(&roots, Some(&record)).is_ok()));
+        let loaded = loaded.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(loaded, Ok(true), "the font behind the pipe");
     }
 
     /// The record alone is enough to load a font. The one it names here sits

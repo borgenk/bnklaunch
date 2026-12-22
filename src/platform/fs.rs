@@ -161,6 +161,11 @@ pub fn exists(path: &str) -> bool {
     stat_path(path, 0).is_some()
 }
 
+/// Whether a path resolves to a regular file (following symlinks).
+pub fn is_file(path: &str) -> bool {
+    stat_path(path, 0).is_some_and(|st| st.st_mode & S_IFMT == S_IFREG)
+}
+
 /// Whether a path resolves to a regular file with an execute bit set
 /// (following symlinks).
 pub fn is_executable(path: &str) -> bool {

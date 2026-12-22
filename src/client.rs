@@ -30,7 +30,8 @@ const MAX_RELEASED_KEYBOARDS: usize = 4;
 const IFACE_CAP: usize = 64;
 
 /// Object ID allocator. It starts at 2, since 1 is wl_display, and only counts
-/// up: a launcher closes long before 32 bits of ids run out.
+/// up: a launcher closes long before the millions of ids libwayland accepts
+/// from a client run out.
 pub struct IdAllocator {
     next_id: u32,
 }
