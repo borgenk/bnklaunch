@@ -44,12 +44,15 @@ pub mod wl_seat {
     pub const GET_KEYBOARD: u16 = 1;
     pub const EV_CAPABILITIES: u16 = 0;
     pub const EV_NAME: u16 = 1;
+    /// The version that added the release requests of the seat's devices.
+    pub const VERSION_RELEASE: u32 = 3;
     /// Capability bits reported by EV_CAPABILITIES.
     pub const CAP_POINTER: u32 = 1;
     pub const CAP_KEYBOARD: u32 = 2;
 }
 
 pub mod wl_keyboard {
+    pub const RELEASE: u16 = 0;
     pub const EV_KEYMAP: u16 = 0;
     pub const EV_ENTER: u16 = 1;
     pub const EV_LEAVE: u16 = 2;
@@ -61,6 +64,7 @@ pub mod wl_keyboard {
 }
 
 pub mod wl_pointer {
+    pub const RELEASE: u16 = 1;
     pub const EV_ENTER: u16 = 0;
     pub const EV_LEAVE: u16 = 1;
     pub const EV_MOTION: u16 = 2;
@@ -177,6 +181,7 @@ pub mod wp_cursor_shape_manager_v1 {
 }
 
 pub mod wp_cursor_shape_device_v1 {
+    pub const DESTROY: u16 = 0;
     pub const SET_SHAPE: u16 = 1;
 }
 

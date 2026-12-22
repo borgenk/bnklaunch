@@ -23,6 +23,9 @@ const MAX_IDS: usize = 256;
 const CONFIGURE_GRACE_MS: u64 = 100;
 /// Most globals the compositor advertises that we track.
 const MAX_GLOBALS: usize = 64;
+/// Most released keyboards still waiting for the compositor to delete them. One
+/// is the normal case.
+const MAX_RELEASED_KEYBOARDS: usize = 4;
 /// Byte capacity of a stored interface name. The reader hands out a borrowed
 /// str, so this bounds only what a tracked global keeps, and every name it
 /// keeps is one of the six the launcher binds.
@@ -88,6 +91,8 @@ pub struct Bindings {
     pub compositor: Option<u32>,
     pub shm: Option<u32>,
     pub seat: Option<u32>,
+    /// The version the seat was bound at, which its devices share.
+    pub seat_version: u32,
     pub layer_shell: Option<u32>,
     pub data_device_manager: Option<u32>,
     pub cursor_shape_manager: Option<u32>,
@@ -97,6 +102,9 @@ pub struct Bindings {
 /// the compositor populates the keymap on the first wl_keyboard.keymap event.
 pub struct Keyboard {
     pub id: Option<u32>,
+    /// Keyboards the seat took away, until the compositor confirms each is gone.
+    /// A keymap already on its way to one still carries an fd.
+    released: ArrayVec<u32, MAX_RELEASED_KEYBOARDS>,
     pub focused: bool,
     pub xkb: Xkb,
 }
@@ -131,6 +139,13 @@ impl Default for KeyRepeat {
 }
 
 impl KeyRepeat {
+    /// Forget the held key.
+    fn stop(&mut self) {
+        self.held_key = None;
+        self.press_time = None;
+        self.repeating = false;
+    }
+
     /// Milliseconds until the held key is next due to repeat, zero when it is
     /// due now. None when no key is held, or when the rate says never. The
     /// event loop parks for this long, and should_repeat reads the same answer.
@@ -258,6 +273,7 @@ impl Client {
             frame_callback: None,
             keyboard: Keyboard {
                 id: None,
+                released: ArrayVec::new(),
                 focused: false,
                 xkb: Xkb::new()?,
             },
@@ -371,6 +387,7 @@ impl Client {
                     let mut r = msg.reader();
                     if let Ok(id) = r.u32() {
                         self.clipboard.release_id(id);
+                        self.keyboard.released.retain(|&k| k != id);
                         self.ids.recycle(id);
                     }
                 }
@@ -450,6 +467,14 @@ impl Client {
                 proto::wl_seat::EV_CAPABILITIES => {
                     let mut r = msg.reader();
                     let caps = r.u32()?;
+                    // A device that goes away takes its object with it, and gets a
+                    // new one when it comes back.
+                    if (caps & proto::wl_seat::CAP_KEYBOARD) == 0 {
+                        self.release_keyboard()?;
+                    }
+                    if (caps & proto::wl_seat::CAP_POINTER) == 0 {
+                        self.release_pointer()?;
+                    }
                     // Request keyboard if available
                     if (caps & proto::wl_seat::CAP_KEYBOARD) != 0 && self.keyboard.id.is_none() {
                         let keyboard_id = self.ids.allocate();
@@ -483,6 +508,13 @@ impl Client {
                 }
                 proto::wl_seat::EV_NAME => {}
                 _ => {}
+            }
+            return Ok(());
+        }
+
+        if self.keyboard.released.contains(&msg.object) {
+            if msg.opcode == proto::wl_keyboard::EV_KEYMAP {
+                drop(self.socket.take_fd());
             }
             return Ok(());
         }
@@ -538,9 +570,7 @@ impl Client {
 
                         self.handle_key_action(key);
                     } else if self.key_repeat.held_key == Some(key) {
-                        self.key_repeat.held_key = None;
-                        self.key_repeat.press_time = None;
-                        self.key_repeat.repeating = false;
+                        self.key_repeat.stop();
                     }
                 }
                 proto::wl_keyboard::EV_MODIFIERS => {
@@ -661,6 +691,46 @@ impl Client {
             self.present.release(&mut self.socket, msg.object)?;
         }
 
+        Ok(())
+    }
+
+    /// The seat lost its keyboard: an unplugged device, a KVM switch. Release the
+    /// object, and stop repeating a key whose release will never come.
+    fn release_keyboard(&mut self) -> Result<()> {
+        let Some(id) = self.keyboard.id.take() else {
+            return Ok(());
+        };
+        if self.bindings.seat_version >= proto::wl_seat::VERSION_RELEASE {
+            self.socket.request(id, proto::wl_keyboard::RELEASE, &[])?;
+        }
+        // Full only when the compositor confirms no deletions. The oldest is then
+        // the least likely to still be sent to.
+        if self.keyboard.released.is_full() {
+            self.keyboard.released.remove(0);
+        }
+        let _ = self.keyboard.released.push(id);
+        self.key_repeat.stop();
+        Ok(())
+    }
+
+    /// The seat lost its pointer. Release the object and the device that sets its
+    /// image, and forget the press or drag it was in.
+    fn release_pointer(&mut self) -> Result<()> {
+        let Pointer {
+            id: Some(id),
+            shape_device,
+            ..
+        } = core::mem::take(&mut self.pointer)
+        else {
+            return Ok(());
+        };
+        if let Some(device_id) = shape_device {
+            self.socket
+                .request(device_id, proto::wp_cursor_shape_device_v1::DESTROY, &[])?;
+        }
+        if self.bindings.seat_version >= proto::wl_seat::VERSION_RELEASE {
+            self.socket.request(id, proto::wl_pointer::RELEASE, &[])?;
+        }
         Ok(())
     }
 
@@ -923,6 +993,9 @@ impl Client {
 
             let id = self.ids.allocate();
             *slot = Some(id);
+            if iface == proto::IFACE_SEAT {
+                self.bindings.seat_version = version.min(want);
+            }
             self.socket.request(
                 registry_id,
                 proto::wl_registry::BIND,
@@ -1269,9 +1342,8 @@ mod tests {
     }
 
     /// A client that has bound a seat and the cursor shape manager from the
-    /// registry and got its pointer, and the id of the device that sets the
-    /// pointer's image.
-    fn pointer_client() -> (Client, Fd, u32) {
+    /// registry, before the seat has said what devices it has.
+    fn seat_client() -> (Client, Fd) {
         let (mut client, peer) = test_client();
         client.init().expect("registry");
         let registry = client.bindings.registry.expect("registry");
@@ -1292,20 +1364,27 @@ mod tests {
             client.dispatch().expect("global");
         }
         client.bind_globals().expect("bind");
-        let seat = client.bindings.seat.expect("seat");
-        let manager = client.bindings.cursor_shape_manager.expect("manager");
         sent_requests(&peer);
+        (client, peer)
+    }
 
+    /// Have the seat announce the devices it has now, and return what the client
+    /// sent in answer.
+    fn capabilities(client: &mut Client, peer: &Fd, caps: u32) -> Vec<(u32, u16, Vec<u8>)> {
+        let seat = client.bindings.seat.expect("seat");
         client
-            .handle_message(event(
-                seat,
-                proto::wl_seat::EV_CAPABILITIES,
-                &[proto::wl_seat::CAP_POINTER],
-            ))
+            .handle_message(event(seat, proto::wl_seat::EV_CAPABILITIES, &[caps]))
             .expect("capabilities");
+        sent_requests(peer)
+    }
+
+    /// Give the client a pointer, and return the id of the device that sets its
+    /// image.
+    fn add_pointer(client: &mut Client, peer: &Fd) -> u32 {
+        let manager = client.bindings.cursor_shape_manager.expect("manager");
+        let sent = capabilities(client, peer, proto::wl_seat::CAP_POINTER);
         let pointer = client.pointer.id.expect("pointer");
-        let device = sent_requests(&peer)
-            .iter()
+        sent.iter()
             .find(|(object, opcode, _)| {
                 *object == manager && *opcode == proto::wp_cursor_shape_manager_v1::GET_POINTER
             })
@@ -1315,8 +1394,104 @@ mod tests {
                 assert_eq!(r.u32().expect("pointer"), pointer);
                 device
             })
-            .expect("a shape device for the pointer");
-        (client, peer, device)
+            .expect("a shape device for the pointer")
+    }
+
+    /// A mouse unplugged in the middle of a press and plugged back in works like
+    /// one that was there all along: the old objects are released, the press is
+    /// forgotten, and the new pointer's clicks and image requests go through.
+    #[test]
+    fn a_pointer_that_comes_back_works_again() {
+        let (mut client, peer) = seat_client();
+        let old_device = add_pointer(&mut client, &peer);
+        let old = client.pointer.id.expect("pointer");
+        let press = [6, 0, proto::BTN_LEFT, proto::wl_pointer::BUTTON_PRESSED];
+        client
+            .handle_message(event(old, proto::wl_pointer::EV_BUTTON, &press))
+            .expect("press");
+
+        let sent: Vec<_> = capabilities(&mut client, &peer, 0)
+            .iter()
+            .map(|(object, opcode, _)| (*object, *opcode))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (old_device, proto::wp_cursor_shape_device_v1::DESTROY),
+                (old, proto::wl_pointer::RELEASE)
+            ]
+        );
+        assert!(!client.pointer.button_pressed);
+
+        let device = add_pointer(&mut client, &peer);
+        let pointer = client.pointer.id.expect("pointer");
+        assert_ne!(pointer, old);
+        client
+            .handle_message(event(
+                pointer,
+                proto::wl_pointer::EV_ENTER,
+                &[9, 0, 256, 256],
+            ))
+            .expect("enter");
+        client.socket.flush().expect("flush");
+        assert!(
+            sent_requests(&peer)
+                .iter()
+                .any(|(object, _, _)| *object == device)
+        );
+        client
+            .handle_message(event(pointer, proto::wl_pointer::EV_BUTTON, &press))
+            .expect("press");
+        assert!(client.pointer.clicked);
+    }
+
+    /// A keyboard that goes away releases its object and ends the repeat of the
+    /// key it held. A keymap already sent to it still takes its fd off the queue,
+    /// or the next keyboard's keymap would read that one. Once the compositor
+    /// confirms the id is gone, a new keyboard may get the same id.
+    #[test]
+    fn a_keyboard_that_goes_away_stops_repeating_and_takes_its_late_keymap() {
+        let (mut client, peer) = seat_client();
+        capabilities(&mut client, &peer, proto::wl_seat::CAP_KEYBOARD);
+        let old = client.keyboard.id.expect("keyboard");
+        let press = [6, 0, 30, proto::wl_keyboard::KEY_PRESSED];
+        client
+            .handle_message(event(old, proto::wl_keyboard::EV_KEY, &press))
+            .expect("key");
+        assert!(client.key_repeat.time_until_due().is_some());
+
+        let sent = capabilities(&mut client, &peer, 0);
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].0, sent[0].1), (old, proto::wl_keyboard::RELEASE));
+        assert_eq!(client.key_repeat.time_until_due(), None);
+
+        let mut msg: ArrayVec<u8, 64> = ArrayVec::new();
+        wire::encode(
+            &mut msg,
+            old,
+            proto::wl_keyboard::EV_KEYMAP,
+            &[Arg::Uint(1), Arg::Uint(1)],
+        )
+        .expect("encode");
+        let (_read_end, late) = pipe();
+        let sent = syscall::send_with_fds(peer.as_raw_fd(), &msg, &[late.as_raw_fd()]);
+        assert_eq!(sent as usize, msg.len());
+        client.dispatch().expect("the late keymap");
+        assert!(client.socket.take_fd().is_none(), "its fd is still queued");
+
+        client
+            .handle_message(event(
+                proto::WL_DISPLAY,
+                proto::wl_display::EV_DELETE_ID,
+                &[old],
+            ))
+            .expect("delete_id");
+        capabilities(&mut client, &peer, proto::wl_seat::CAP_KEYBOARD);
+        assert_eq!(client.keyboard.id, Some(old), "the id is handed out again");
+        client
+            .handle_message(event(old, proto::wl_keyboard::EV_KEY, &press))
+            .expect("key");
+        assert!(client.key_repeat.time_until_due().is_some());
     }
 
     /// The compositor leaves the pointer's image undefined on enter and ignores
@@ -1325,7 +1500,8 @@ mod tests {
     /// only when it crosses the edge of the input field.
     #[test]
     fn the_pointer_image_follows_the_input_field() {
-        let (mut client, peer, device) = pointer_client();
+        let (mut client, peer) = seat_client();
+        let device = add_pointer(&mut client, &peer);
         let pointer = client.pointer.id.expect("pointer");
         let at = |x: f64, y: f64| [(x * 256.0) as u32, (y * 256.0) as u32];
         let [field_x, field_y] = at(200.0, 20.0);
