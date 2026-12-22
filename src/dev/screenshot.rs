@@ -75,6 +75,7 @@ fn frame(font: &Font) -> (Vec<u32>, u32, u32) {
 
     let state = AppState::new(Catalog::new().expect("catalog"), Default::default());
     let caret = Caret {
+        first: 0,
         offset: QUERY.chars().count(),
         selection: None,
         visible: true,

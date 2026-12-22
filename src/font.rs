@@ -323,6 +323,21 @@ impl Font {
             .sum()
     }
 
+    /// The earliest char offset from which the text fits in width.
+    pub fn tail_that_fits(&self, text: &str, width: f32, size: f32) -> usize {
+        let px = pixel_size(size);
+        let mut start = text.chars().count();
+        let mut used = 0.0f32;
+        for ch in text.chars().rev() {
+            used += self.advance(ch, px);
+            if used > width {
+                break;
+            }
+            start -= 1;
+        }
+        start
+    }
+
     /// Find the char offset closest to a pixel x position (for mouse hit-testing).
     pub fn char_offset_at_x(&self, text: &str, x: f32, size: f32) -> usize {
         let px = pixel_size(size);

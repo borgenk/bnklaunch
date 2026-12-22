@@ -348,6 +348,10 @@ fn event_loop(
     let (mut results, mut total_rows) =
         resolve_results(&last_query, search_enabled, &state.entries, &state.recents);
 
+    // The first char of the input on screen, past zero once the text is longer
+    // than the field.
+    let mut first_char = 0;
+
     // Whatever changes the picture marks it here, and the next turn paints it
     // once, as soon as the compositor is ready for a frame. Until then the loop
     // keeps handling input; the frame that goes out shows the latest state.
@@ -400,6 +404,7 @@ fn event_loop(
                 font,
                 search_enabled,
                 theme,
+                first_char,
                 cursor_visible,
             )?
         {
@@ -517,7 +522,14 @@ fn event_loop(
         }
 
         // Handle pointer clicks on a result row, and click/drag in the input box
-        handle_pointer_input(client, &mut state.selected, font, total_rows, theme.rows);
+        handle_pointer_input(
+            client,
+            &mut state.selected,
+            font,
+            first_char,
+            total_rows,
+            theme.rows,
+        );
 
         // The second press closes the launcher after this turn's input is
         // handled, so an Enter or a click in the same turn cannot undo it.
@@ -536,6 +548,7 @@ fn event_loop(
             let text = client.editor.text_owned();
             let query_changed = text != last_query;
             last_query = text;
+            first_char = ui::scroll_to_caret(font, &text, client.editor.cursor(), first_char);
             (results, total_rows) =
                 resolve_results(&text, search_enabled, &state.entries, &state.recents);
 
@@ -637,6 +650,7 @@ fn dispatch_launch(
 
 /// Draw the given rows into the next frame and show it, when one can go.
 /// Returns whether it did.
+#[allow(clippy::too_many_arguments)]
 fn repaint(
     client: &mut Client,
     state: &AppState,
@@ -644,10 +658,12 @@ fn repaint(
     font: &font::Font,
     search_enabled: bool,
     theme: &Theme,
+    first_char: usize,
     cursor_visible: bool,
 ) -> Result<bool> {
     let text = client.editor.text_owned();
     let caret = ui::Caret {
+        first: first_char,
         offset: client.editor.cursor(),
         selection: client.editor.selection(),
         visible: cursor_visible,
@@ -678,6 +694,7 @@ fn handle_pointer_input(
     client: &mut Client,
     selected: &mut usize,
     font: &font::Font,
+    first_char: usize,
     total_rows: usize,
     rows: ui::Rows,
 ) {
@@ -695,9 +712,7 @@ fn handle_pointer_input(
             return;
         }
         if ui::input_box_contains(x, y) {
-            let text_offset_px = (x - ui::TEXT_X as f64).max(0.0) as f32;
-            let char_offset =
-                font.char_offset_at_x(client.editor.text(), text_offset_px, font::INPUT_SIZE);
+            let char_offset = ui::input_char_at(font, client.editor.text(), first_char, x);
             client.handle_pointer_click(char_offset);
         } else {
             // Only a press in the input box starts a selection.
@@ -709,9 +724,7 @@ fn handle_pointer_input(
     if let Some((x, y)) = client.pointer.dragging.take()
         && ui::input_box_contains(x, y)
     {
-        let text_offset_px = (x - ui::TEXT_X as f64).max(0.0) as f32;
-        let char_offset =
-            font.char_offset_at_x(client.editor.text(), text_offset_px, font::INPUT_SIZE);
+        let char_offset = ui::input_char_at(font, client.editor.text(), first_char, x);
         client.handle_pointer_drag(char_offset);
     }
 }

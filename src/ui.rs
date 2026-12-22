@@ -106,6 +106,9 @@ pub(crate) const TEXT_X: u32 = 15;
 /// window edge.
 pub(crate) const TEXT_W: u32 = WINDOW_WIDTH - TEXT_X - 115;
 
+/// Width of the caret.
+const CARET_W: u32 = 2;
+
 /// Y position where results start, flush under the input field
 const RESULTS_START_Y: u32 = INPUT_BOX_H;
 
@@ -147,8 +150,40 @@ pub(crate) fn input_box_contains(x: f64, y: f64) -> bool {
     y >= 0.0 && y < INPUT_BOX_H as f64 && x >= TEXT_X as f64 && x < WINDOW_WIDTH as f64
 }
 
+/// Split the text at a char offset.
+fn split_at_char(text: &str, offset: usize) -> (&str, &str) {
+    let byte = text
+        .char_indices()
+        .nth(offset)
+        .map_or(text.len(), |(i, _)| i);
+    text.split_at(byte)
+}
+
+/// The first char of the input to draw, so that the caret is inside the field.
+/// It moves from where it was only as far as it has to, so the text stands still
+/// while the caret moves within the field.
+pub(crate) fn scroll_to_caret(font: &font::Font, text: &str, caret: usize, first: usize) -> usize {
+    let room = (TEXT_W - CARET_W) as f32;
+    // Starting earlier leaves the caret past the right edge. Starting later
+    // than the end of the text needs leaves the field partly empty.
+    let earliest = font.tail_that_fits(split_at_char(text, caret).0, room, font::INPUT_SIZE);
+    let latest = font.tail_that_fits(text, room, font::INPUT_SIZE).min(caret);
+    first.min(latest).max(earliest)
+}
+
+/// The char offset in the input under a pointer x position, with first the
+/// first char drawn.
+pub(crate) fn input_char_at(font: &font::Font, text: &str, first: usize, x: f64) -> usize {
+    let (hidden, shown) = split_at_char(text, first);
+    let px = (x - TEXT_X as f64).max(0.0) as f32;
+    hidden.chars().count() + font.char_offset_at_x(shown, px, font::INPUT_SIZE)
+}
+
 /// What the caret and the selection look like this frame.
 pub(crate) struct Caret {
+    /// Char offset of the first char drawn, past zero once the text is longer
+    /// than the field.
+    pub first: usize,
     /// Char offset of the caret in the input text.
     pub offset: usize,
     /// The selected range, as char offsets.
@@ -172,9 +207,13 @@ pub(crate) fn draw_ui(
     caret: &Caret,
     theme: &Theme,
 ) {
-    let cursor = caret.offset;
-    let selection = caret.selection;
     let cursor_visible = caret.visible;
+    let shown = split_at_char(input_text, caret.first).1;
+    // Where a char offset in the input is drawn, stopping at the field's edges.
+    let field_x = |offset: usize| {
+        let x = font.x_at_char_offset(shown, offset.saturating_sub(caret.first), font::INPUT_SIZE);
+        TEXT_X + (x as u32).min(TEXT_W)
+    };
 
     // A single flat surface; the selected row is the only part that washes.
     pixels.fill(theme.background.argb());
@@ -185,27 +224,20 @@ pub(crate) fn draw_ui(
     let cursor_h = text_h as u32;
 
     // Selection highlight (drawn before text so text appears on top)
-    if let Some((sel_start, sel_end)) = selection {
-        let start_px = font.x_at_char_offset(input_text, sel_start, font::INPUT_SIZE);
-        let end_px = font.x_at_char_offset(input_text, sel_end, font::INPUT_SIZE);
-        let sel_width = (end_px - start_px) as u32;
+    if let Some((sel_start, sel_end)) = caret.selection {
+        let start_x = field_x(sel_start);
+        let sel_width = field_x(sel_end).saturating_sub(start_x);
         if sel_width > 0 {
-            pixels.fill_rect(
-                TEXT_X + start_px as u32,
-                text_y,
-                sel_width,
-                cursor_h,
-                theme.selection.argb(),
-            );
+            pixels.fill_rect(start_x, text_y, sel_width, cursor_h, theme.selection.argb());
         }
     }
 
     // Input text
-    if !input_text.is_empty() {
+    if !shown.is_empty() {
         pixels.draw_text(
             TEXT_X,
             text_y,
-            input_text,
+            shown,
             theme.text.argb(),
             TEXT_W,
             font,
@@ -215,11 +247,10 @@ pub(crate) fn draw_ui(
 
     // Cursor (hidden on the blink-off phase)
     if cursor_visible {
-        let cursor_px = font.x_at_char_offset(input_text, cursor, font::INPUT_SIZE);
         pixels.fill_rect(
-            TEXT_X + cursor_px as u32,
+            field_x(caret.offset),
             text_y,
-            2,
+            CARET_W,
             cursor_h,
             theme.caret.argb(),
         );
@@ -370,6 +401,14 @@ fn draw_preview_row(
 mod tests {
     use crate::ui::*;
 
+    fn fixture_font() -> font::Font {
+        font::Font::from_path(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/test-font.ttf"
+        ))
+        .expect("fixture font")
+    }
+
     /// A point comfortably inside the window horizontally, which is what every
     /// vertical case below wants to hold still.
     const MID_X: f64 = (WINDOW_WIDTH / 2) as f64;
@@ -444,16 +483,13 @@ mod tests {
         rows: usize,
         passes: usize,
     ) -> Vec<u32> {
-        let font = font::Font::from_path(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/test-font.ttf"
-        ))
-        .expect("fixture font");
+        let font = fixture_font();
         let state = AppState::new(
             desktop::Catalog::new().expect("catalog"),
             Default::default(),
         );
         let caret = Caret {
+            first: 0,
             offset: 0,
             selection: None,
             visible: false,
@@ -661,6 +697,73 @@ mod tests {
         assert!(!input_box_contains(TEXT_X as f64 - 1.0, inside));
         assert!(!input_box_contains(WINDOW_WIDTH as f64, inside));
         assert!(!input_box_contains(TEXT_X as f64, RESULTS_START_Y as f64));
+    }
+
+    /// The field scrolls when the caret would leave it and stands still
+    /// otherwise, and it is full whenever the text is longer than it.
+    #[test]
+    fn the_field_scrolls_only_as_far_as_the_caret_needs() {
+        let font = fixture_font();
+        let long = "abcdefghij".repeat(20);
+        let scroll = |text: &str, caret, first| scroll_to_caret(&font, text, caret, first);
+
+        assert_eq!(scroll("app", 3, 0), 0, "short text");
+        let end = scroll(&long, 200, 0);
+        assert!(end > 0 && end < 200, "typed past the edge: {end}");
+        assert_eq!(scroll(&long, end + 5, end), end, "moved within the field");
+        assert_eq!(scroll(&long, end, end), end, "moved to the left edge");
+        assert_eq!(scroll(&long, end - 1, end), end - 1, "moved past it");
+        assert_eq!(scroll(&long, 0, end), 0, "Home");
+        assert_eq!(scroll(&long[..190], 190, end), end - 10, "deleted ten");
+        assert_eq!(scroll("app", 3, end), 0, "replaced with short text");
+    }
+
+    /// Only the gutter lies past the field, so nothing of a long input shows
+    /// there: not the caret at its end, nor a selection of all of it.
+    #[test]
+    fn a_long_input_stays_inside_the_field() {
+        let font = fixture_font();
+        let theme = Theme::DEFAULT;
+        let state = AppState::new(
+            desktop::Catalog::new().expect("catalog"),
+            Default::default(),
+        );
+        let text = "abcdefghij".repeat(20);
+        let draw = |offset, selection, visible| {
+            let first = scroll_to_caret(&font, &text, offset, 0);
+            let caret = Caret {
+                first,
+                offset,
+                selection,
+                visible,
+            };
+            let mut buf = shm::PixelBuffer::new(WINDOW_WIDTH, calculate_height(0, theme.rows))
+                .expect("offscreen buffer");
+            draw_ui(&mut buf, &text, &state, &[], &font, false, &caret, &theme);
+            buf.pixels_u32().to_vec()
+        };
+        let row = INPUT_BOX_H / 2;
+        let columns = |frame: &[u32], color: Color| -> Vec<u32> {
+            (0..WINDOW_WIDTH)
+                .filter(|&x| at(frame, x, row) == color.argb())
+                .collect()
+        };
+        let field = TEXT_X..TEXT_X + TEXT_W;
+
+        let caret = columns(&draw(200, None, true), theme.caret);
+        let hidden = columns(&draw(200, None, false), theme.caret);
+        let drawn: Vec<_> = caret.iter().filter(|x| !hidden.contains(x)).collect();
+        assert!(!drawn.is_empty(), "the caret at the end of the text shows");
+        assert!(caret.iter().all(|x| field.contains(x)), "caret: {caret:?}");
+
+        // All of it selected from the end, as Shift+Home leaves it.
+        let selected = columns(&draw(0, Some((0, 200)), false), theme.selection);
+        assert!(!selected.is_empty(), "the selection shows");
+        assert!(
+            selected.iter().all(|x| field.contains(x)),
+            "selection up to {:?}",
+            selected.last()
+        );
     }
 
     #[test]

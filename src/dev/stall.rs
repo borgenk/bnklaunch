@@ -1524,6 +1524,36 @@ fn a_press_right_after_a_drag_starts_over() {
     assert_eq!(out.text, "bab");
 }
 
+/// A text longer than the field scrolls to keep the caret in it. A click at the
+/// field's left edge then lands on the first letter still showing, and the letter
+/// typed there goes in the middle of the text.
+#[test]
+fn a_click_in_a_scrolled_field_lands_on_the_letter_shown_there() {
+    if Ring::new(8).is_err() {
+        return;
+    }
+    let mut h = Harness::start("scrolled-click");
+    for _ in 0..200 {
+        h.tap(KEY_A);
+    }
+    h.peer.pump_for(Duration::from_millis(100));
+    h.peer.pointer_enter(16, 27);
+    h.peer.button(true);
+    h.peer.button(false);
+    h.peer.pump_for(Duration::from_millis(30));
+    h.tap(KEY_B);
+    h.peer.pump_for(Duration::from_millis(30));
+
+    let out = h.finish().expect("the launcher did not close");
+    assert_eq!(out.result, Ok(()));
+    assert_eq!(out.text.len(), 201);
+    let at = out
+        .text
+        .find('b')
+        .expect("the letter typed after the click");
+    assert!(at > 0 && at < 200, "it went in at {at}");
+}
+
 /// A click on a row launches that row at once. A paste still arriving is dropped,
 /// since its text would put another list under the click.
 #[test]
