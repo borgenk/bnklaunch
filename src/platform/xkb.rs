@@ -43,6 +43,18 @@ pub mod keycode {
     pub const KEY_DELETE: u32 = 111;
 }
 
+/// XKB keysyms of the keypad's editing keys, which its number keys turn into
+/// when NumLock is off.
+pub mod keysym {
+    pub const KP_HOME: u32 = 0xff95;
+    pub const KP_LEFT: u32 = 0xff96;
+    pub const KP_UP: u32 = 0xff97;
+    pub const KP_RIGHT: u32 = 0xff98;
+    pub const KP_DOWN: u32 = 0xff99;
+    pub const KP_END: u32 = 0xff9c;
+    pub const KP_DELETE: u32 = 0xff9f;
+}
+
 /// Wayland passes raw evdev keycodes; XKB expects them offset by +8.
 const EVDEV_OFFSET: u32 = 8;
 
@@ -85,6 +97,7 @@ unsafe extern "C" {
         locked_layout: u32,
     ) -> u32;
     fn xkb_state_key_get_utf8(st: *mut c_void, key: u32, buf: *mut c_char, size: usize) -> c_int;
+    fn xkb_state_key_get_one_sym(st: *mut c_void, key: u32) -> u32;
     fn xkb_state_mod_index_is_active(st: *mut c_void, idx: u32, components: u32) -> c_int;
 }
 
@@ -216,6 +229,17 @@ impl Xkb {
         };
         // SAFETY: state is valid; idx came from xkb_keymap_mod_get_index.
         unsafe { xkb_state_mod_index_is_active(state.as_ptr(), idx, XKB_STATE_MODS_EFFECTIVE) > 0 }
+    }
+
+    /// The keysym this key has under the modifiers currently in effect. None
+    /// without a keymap; zero, XKB's NoSymbol, for a key the layout does not map.
+    pub fn key_sym(&self, keycode: u32) -> Option<u32> {
+        let state = self.state?;
+        // SAFETY: state is valid (NonNull, owned), and the call takes any keycode.
+        // The saturate keeps the evdev offset from wrapping, as in key_char.
+        Some(unsafe {
+            xkb_state_key_get_one_sym(state.as_ptr(), keycode.saturating_add(EVDEV_OFFSET))
+        })
     }
 
     /// The character this key types under the modifiers currently in effect, if

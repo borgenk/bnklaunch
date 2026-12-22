@@ -8,7 +8,7 @@ use crate::instance::{self, Claim, Instance};
 use crate::platform::error::elog;
 use crate::platform::error::{Error, Result};
 use crate::platform::time::Instant;
-use crate::platform::xkb::{Xkb, keycode};
+use crate::platform::xkb::{Xkb, keycode, keysym};
 use crate::platform::{arena, env, syscall, uring};
 use crate::ui::{MAX_RESULTS, Theme, WINDOW_WIDTH, calculate_height, draw_ui};
 use crate::{cache, config, denylist, font, launch, ui};
@@ -89,6 +89,18 @@ pub(crate) fn key_action(xkb: &Xkb, keycode: u32) -> KeyAction {
         KEY_RIGHT => return KeyAction::Right,
         KEY_HOME => return KeyAction::Home,
         KEY_END => return KeyAction::End,
+        _ => {}
+    }
+
+    // The keypad's number keys are editing keys or digits, as NumLock decides.
+    match xkb.key_sym(keycode) {
+        Some(keysym::KP_UP) => return KeyAction::Up,
+        Some(keysym::KP_DOWN) => return KeyAction::Down,
+        Some(keysym::KP_LEFT) => return KeyAction::Left,
+        Some(keysym::KP_RIGHT) => return KeyAction::Right,
+        Some(keysym::KP_HOME) => return KeyAction::Home,
+        Some(keysym::KP_END) => return KeyAction::End,
+        Some(keysym::KP_DELETE) => return KeyAction::Delete,
         _ => {}
     }
 
@@ -848,6 +860,38 @@ mod tests {
             keycode::KEY_LEFTALT,
         ] {
             assert_eq!(key_action(&xkb, key), KeyAction::None);
+        }
+    }
+
+    /// With NumLock off the keypad moves the caret and deletes, and with it on it
+    /// types digits, in the layout a compositor sends for a US keyboard.
+    #[test]
+    fn numlock_decides_what_the_keypad_does() {
+        const KEYMAP: &[u8] = br#"xkb_keymap {
+            xkb_keycodes { include "evdev" };
+            xkb_types { include "complete" };
+            xkb_compat { include "complete" };
+            xkb_symbols { include "pc+us+inet(evdev)" };
+        };"#;
+        /// Mod2, which NumLock sets.
+        const NUMLOCK: u32 = 1 << 4;
+        /// Each key's evdev code, and what it is with NumLock off and on.
+        const KEYPAD: [(u32, KeyAction, char); 7] = [
+            (71, KeyAction::Home, '7'),
+            (72, KeyAction::Up, '8'),
+            (75, KeyAction::Left, '4'),
+            (77, KeyAction::Right, '6'),
+            (79, KeyAction::End, '1'),
+            (80, KeyAction::Down, '2'),
+            (83, KeyAction::Delete, '.'),
+        ];
+        let mut xkb = Xkb::new().expect("xkb context");
+        xkb.load_keymap(KEYMAP, 1).expect("keymap");
+        for (key, action, digit) in KEYPAD {
+            xkb.update_modifiers(0, 0, 0, 0);
+            assert_eq!(key_action(&xkb, key), action);
+            xkb.update_modifiers(0, 0, NUMLOCK, 0);
+            assert_eq!(key_action(&xkb, key), KeyAction::Char(digit));
         }
     }
 
