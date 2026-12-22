@@ -76,8 +76,7 @@ impl CPath {
         Some(CPath { buf })
     }
 
-    /// The NUL-terminated bytes, for a caller that hands the kernel a raw path
-    /// pointer of its own (the ring's openat does).
+    /// The NUL-terminated bytes, for a call that takes the path by pointer.
     pub fn as_ptr(&self) -> *const u8 {
         self.buf.as_ptr()
     }

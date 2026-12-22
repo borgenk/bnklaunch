@@ -6,24 +6,24 @@
 //! mirroring xkb.rs: a small extern "C" block, one struct that owns the C-side
 //! handles, a Drop impl, and methods that return owned data.
 //!
-//! Only one font is ever loaded, so the Library and Face live in a single
-//! struct rather than separate wrappers. That sidesteps the teardown ordering
-//! (a face must be freed before the library it came from) and the lifetime
-//! plumbing a split would require.
+//! Only one font is ever loaded, so the Face owns the library it came from, and
+//! dropping it frees the two in the order FreeType asks for.
 //!
 //! FreeType exposes glyph data as struct fields reached from the Face pointer
 //! (face->glyph->bitmap, face->size->metrics), not through accessors. The
 //! repr(C) structs below mirror those layouts up to the last field this module
 //! reads; FreeType allocates the full structs, this code only reads fields, so
 //! declaring the prefix with matching primitive types is enough and repr(C)
-//! reproduces the C padding. The fields touched here are old and load-bearing
-//! for every FreeType consumer, so the offsets have been ABI-stable for years.
+//! reproduces the C padding. The offset of every field read is checked at
+//! compile time.
 
 use core::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_ushort, c_void};
+use core::mem::offset_of;
 use core::ptr::{self, NonNull};
 
 use crate::platform::arena::ArrayVec;
 use crate::platform::error::{Error, Result};
+use crate::platform::fs;
 
 /// Largest glyph coverage bitmap (width * rows). The UI font sizes are small,
 /// so a glyph never approaches this; an oversized one renders blank.
@@ -57,10 +57,9 @@ unsafe extern "C" {
     fn FT_Init_FreeType(alibrary: *mut FtLibrary) -> FtError;
     fn FT_Done_FreeType(library: FtLibrary) -> FtError;
 
-    fn FT_New_Memory_Face(
+    fn FT_New_Face(
         library: FtLibrary,
-        file_base: *const u8,
-        file_size: c_long,
+        filepathname: *const c_char,
         face_index: c_long,
         aface: *mut FtFace,
     ) -> FtError;
@@ -184,6 +183,25 @@ struct FtFaceRec {
     size: *mut FtSizeRec,
 }
 
+// Every field read through a FreeType pointer, as offsetof gives it over
+// freetype.h on x86_64.
+const _: () = {
+    assert!(offset_of!(FtFaceRec, glyph) == 152);
+    assert!(offset_of!(FtFaceRec, size) == 160);
+    assert!(offset_of!(FtGlyphSlotRec, advance) == 128);
+    assert!(offset_of!(FtGlyphSlotRec, bitmap) == 152);
+    assert!(offset_of!(FtGlyphSlotRec, bitmap_left) == 192);
+    assert!(offset_of!(FtGlyphSlotRec, bitmap_top) == 196);
+    assert!(offset_of!(FtBitmap, rows) == 0);
+    assert!(offset_of!(FtBitmap, width) == 4);
+    assert!(offset_of!(FtBitmap, pitch) == 8);
+    assert!(offset_of!(FtBitmap, buffer) == 16);
+    assert!(offset_of!(FtBitmap, pixel_mode) == 26);
+    assert!(offset_of!(FtSizeRec, metrics) == 24);
+    assert!(offset_of!(FtSizeMetrics, ascender) == 24);
+    assert!(offset_of!(FtSizeMetrics, descender) == 32);
+};
+
 // ---------------------------------------------------------------------------
 // Owning wrapper.
 // ---------------------------------------------------------------------------
@@ -216,84 +234,60 @@ impl Glyph {
     }
 }
 
-/// Owns the FreeType library, the face, and the font-file mapping the face
-/// borrows.
-///
-/// FT_New_Memory_Face does not copy its input; it keeps a pointer into the
-/// bytes for the life of the face. An mmap of the font file backs them: its
-/// address is stable however the Face is moved, and it is unmapped only after
-/// FT_Done_Face runs in Drop.
-pub struct Face {
-    library: NonNull<c_void>,
-    face: NonNull<FtFaceRec>,
-    map_ptr: *mut c_void,
-    map_len: usize,
-}
+/// An initialized FreeType library, freed on drop.
+struct Library(NonNull<c_void>);
 
-// SAFETY: Face uniquely owns its FreeType handles and is never shared across
-// threads (the Font that holds it lives on the main thread). The raw pointers
-// make it !Send by default, which is the behavior we want, so no unsafe impls.
-
-impl Face {
-    /// Build a face from an mmap of the font file. Takes ownership of the
-    /// mapping (unmapped on drop); FreeType reads from it for the face's life.
-    pub fn from_mmap(map_ptr: *mut c_void, map_len: usize) -> Result<Self> {
+impl Library {
+    fn new() -> Result<Self> {
         let mut library: FtLibrary = ptr::null_mut();
         // SAFETY: alibrary points at a live local; FT_Init_FreeType writes the
         // new library handle through it and returns nonzero on failure.
         let err = unsafe { FT_Init_FreeType(&mut library) };
-        if err != 0 {
-            // SAFETY: we own the mapping and free it on this error path.
-            unsafe { crate::platform::syscall::munmap(map_ptr, map_len) };
-            return Err(Error::msg("FT_Init_FreeType failed"));
-        }
-        let library = match NonNull::new(library) {
-            Some(l) => l,
-            None => {
-                // SAFETY: we own the mapping.
-                unsafe { crate::platform::syscall::munmap(map_ptr, map_len) };
-                return Err(Error::msg("FT_Init_FreeType returned null"));
-            }
-        };
+        NonNull::new(library)
+            .filter(|_| err == 0)
+            .map(Self)
+            .ok_or_else(|| Error::msg("FT_Init_FreeType failed"))
+    }
+}
 
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from FT_Init_FreeType and is freed once.
+        unsafe { FT_Done_FreeType(self.0.as_ptr()) };
+    }
+}
+
+/// A font face, and the library it came from. FreeType keeps the font file open
+/// or mapped for as long as the face lives.
+pub struct Face {
+    face: NonNull<FtFaceRec>,
+    /// Dropped after Drop has freed the face.
+    _library: Library,
+}
+
+impl Face {
+    /// Open the first face of a font file.
+    pub fn open(path: &str) -> Result<Self> {
+        let path = fs::cpath(path)?;
+        let library = Library::new()?;
         let mut face: FtFace = ptr::null_mut();
-        // SAFETY: library is valid; the mapping describes the font bytes and
-        // outlives the face (unmapped in Drop after FT_Done_Face); aface points
-        // at a live local. FreeType keeps a pointer into the mapping.
+        // SAFETY: library is valid, path is NUL-terminated and aface points at a
+        // live local. FreeType reads the path during this call only; its stream
+        // keeps the pointer as a debugging aid and never follows it.
         let err = unsafe {
-            FT_New_Memory_Face(
-                library.as_ptr(),
-                map_ptr as *const u8,
-                map_len as c_long,
+            FT_New_Face(
+                library.0.as_ptr(),
+                path.as_ptr().cast::<c_char>(),
                 0,
                 &mut face,
             )
         };
-        if err != 0 {
-            // SAFETY: library came from FT_Init_FreeType; the mapping is ours.
-            unsafe {
-                FT_Done_FreeType(library.as_ptr());
-                crate::platform::syscall::munmap(map_ptr, map_len);
-            }
-            return Err(Error::msg("FT_New_Memory_Face failed"));
-        }
-        let face = match NonNull::new(face) {
-            Some(face) => face,
-            None => {
-                // SAFETY: library is valid and not yet freed; mapping is ours.
-                unsafe {
-                    FT_Done_FreeType(library.as_ptr());
-                    crate::platform::syscall::munmap(map_ptr, map_len);
-                }
-                return Err(Error::msg("FT_New_Memory_Face returned null"));
-            }
-        };
-
+        let face = NonNull::new(face)
+            .filter(|_| err == 0)
+            .ok_or_else(|| Error::msg("FreeType cannot open the font file"))?;
         Ok(Self {
-            library,
             face,
-            map_ptr,
-            map_len,
+            _library: library,
         })
     }
 
@@ -372,24 +366,18 @@ impl Face {
 
 impl Drop for Face {
     fn drop(&mut self) {
-        // The face must be freed before the library it came from, and the
-        // mapping the face reads from only after both. SAFETY: each handle came
-        // from its matching FreeType new call and is freed exactly once; the
-        // mapping is ours and unmapped once.
-        unsafe {
-            FT_Done_Face(self.face.as_ptr());
-            FT_Done_FreeType(self.library.as_ptr());
-            crate::platform::syscall::munmap(self.map_ptr, self.map_len);
-        }
+        // SAFETY: the face came from FT_New_Face and is freed once, before the
+        // library, whose own drop runs after this.
+        unsafe { FT_Done_Face(self.face.as_ptr()) };
     }
 }
 
 /// Copy a FreeType bitmap into a tightly packed top-down coverage buffer of
-/// width * rows bytes, dropping any inter-row padding. Row y starts at
-/// buffer + y*pitch for either pitch sign, so the pointer walk handles an
-/// upward row flow too. Assumes one coverage byte per pixel, so the caller
-/// must confirm FT_PIXEL_MODE_GRAY first; other modes pack pixels differently
-/// and would make the width-byte row read run past the row.
+/// width * rows bytes, dropping any inter-row padding. The gray renderer stores
+/// rows top down, at least width bytes apart; a bitmap laid out any other way is
+/// left blank. Assumes one coverage byte per pixel, so the caller must confirm
+/// FT_PIXEL_MODE_GRAY first; other modes pack pixels differently and would make
+/// the width-byte row read run past the row.
 fn copy_coverage(bitmap: &FtBitmap) -> ArrayVec<u8, GLYPH_MAX> {
     let mut out: ArrayVec<u8, GLYPH_MAX> = ArrayVec::new();
     let width = bitmap.width as usize;
@@ -398,17 +386,20 @@ fn copy_coverage(bitmap: &FtBitmap) -> ArrayVec<u8, GLYPH_MAX> {
     if width == 0 || rows == 0 || bitmap.buffer.is_null() || total > GLYPH_MAX {
         return out;
     }
+    // A negative pitch, for rows stored bottom up, fails the conversion.
+    let Some(pitch) = usize::try_from(bitmap.pitch).ok().filter(|p| *p >= width) else {
+        return out;
+    };
     // Establish the length; every byte is overwritten by the row copies below.
     for _ in 0..total {
         let _ = out.push(0);
     }
-    let pitch = bitmap.pitch as isize;
     for y in 0..rows {
-        // SAFETY: FreeType guarantees |pitch| >= width bytes per row, so the
-        // width-byte read starting at buffer + y*pitch stays within that row.
-        // out is a distinct buffer, disjoint from the source.
+        // SAFETY: the buffer holds rows * pitch bytes and pitch is at least
+        // width, so the width-byte read at y * pitch stays within row y. out is
+        // a distinct buffer, disjoint from the source.
         unsafe {
-            let src = bitmap.buffer.offset(y as isize * pitch);
+            let src = bitmap.buffer.add(y * pitch);
             ptr::copy_nonoverlapping(src, out[y * width..].as_mut_ptr(), width);
         }
     }
@@ -417,42 +408,18 @@ fn copy_coverage(bitmap: &FtBitmap) -> ArrayVec<u8, GLYPH_MAX> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::freetype::*;
 
     const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test-font.ttf");
 
     fn load_face() -> Face {
-        // mmap the fixture the same way the real loader does, then hand the
-        // mapping to the Face (which owns and unmaps it).
-        let cp = crate::platform::fs::cpath(FIXTURE).expect("cpath");
-        let st = crate::platform::syscall::newfstatat(crate::platform::syscall::AT_FDCWD, &cp, 0)
-            .expect("stat fixture");
-        let len = st.st_size as usize;
-        let fd = crate::platform::syscall::openat(
-            crate::platform::syscall::AT_FDCWD,
-            &cp,
-            crate::platform::syscall::O_RDONLY,
-            0,
-        );
-        assert!(fd >= 0, "open fixture");
-        let ptr = unsafe {
-            crate::platform::syscall::mmap(
-                core::ptr::null_mut(),
-                len,
-                crate::platform::syscall::PROT_READ,
-                crate::platform::syscall::MAP_PRIVATE,
-                fd,
-                0,
-            )
-        };
-        assert!(!crate::platform::syscall::mmap_failed(ptr), "mmap fixture");
-        unsafe { crate::platform::syscall::close(fd) };
-        Face::from_mmap(ptr, len).expect("build face from fixture")
+        Face::open(FIXTURE).expect("open the fixture")
     }
 
     #[test]
-    fn loads_fixture() {
-        let _face = load_face();
+    fn a_file_that_is_not_a_font_is_refused() {
+        assert!(Face::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).is_err());
+        assert!(Face::open("/nonexistent/font.ttf").is_err());
     }
 
     #[test]
@@ -473,23 +440,24 @@ mod tests {
         assert_eq!(copy_coverage(&bitmap).as_slice(), &[1u8, 2, 3, 4]);
     }
 
+    /// Rows stored bottom up, or packed closer than their width, would have the
+    /// copy read outside the bitmap.
     #[test]
-    fn copy_coverage_follows_negative_pitch_upward() {
-        // Negative pitch: buffer points at the top row and earlier rows lie at
-        // lower addresses. Memory is [row1, row0]; buffer points at row0.
-        let buf = [3u8, 4, 1, 2];
-        let bitmap = FtBitmap {
-            rows: 2,
-            width: 2,
-            pitch: -2,
-            // SAFETY: in-bounds offset to the second row of a 4-byte array.
-            buffer: unsafe { buf.as_ptr().add(2) },
-            num_grays: 256,
-            pixel_mode: FT_PIXEL_MODE_GRAY,
-            palette_mode: 0,
-            palette: ptr::null_mut(),
-        };
-        assert_eq!(copy_coverage(&bitmap).as_slice(), &[1u8, 2, 3, 4]);
+    fn copy_coverage_leaves_a_bitmap_with_an_unusable_pitch_blank() {
+        let buf = [1u8, 2, 3, 4];
+        for pitch in [-2, 0, 1] {
+            let bitmap = FtBitmap {
+                rows: 2,
+                width: 2,
+                pitch,
+                buffer: buf.as_ptr(),
+                num_grays: 256,
+                pixel_mode: FT_PIXEL_MODE_GRAY,
+                palette_mode: 0,
+                palette: ptr::null_mut(),
+            };
+            assert!(copy_coverage(&bitmap).is_empty(), "pitch {pitch}");
+        }
     }
 
     #[test]

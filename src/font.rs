@@ -11,7 +11,7 @@ use crate::platform::error::{Error, Result};
 use crate::platform::freetype;
 use crate::platform::fs::ScanPath;
 use crate::platform::paged::PagedVec;
-use crate::platform::syscall::{self, AT_FDCWD, DT_DIR, DT_LNK, DT_REG, ENOENT, Fd, O_RDONLY};
+use crate::platform::syscall::{DT_DIR, DT_LNK, DT_REG, ENOENT};
 use crate::platform::{env, fs};
 use crate::{cache, fontpath, shm};
 
@@ -465,9 +465,7 @@ fn walk(
 /// render paths set the size but cannot surface a failure, so a face that
 /// rejects one (a bitmap strike font missing it) is refused here.
 fn load_face(path: &str) -> Result<freetype::Face> {
-    let (ptr, len) = mmap_file(path)?;
-    // Face takes ownership of the mapping and unmaps it on drop.
-    let face = freetype::Face::from_mmap(ptr, len)?;
+    let face = freetype::Face::open(path)?;
     for size in [INPUT_SIZE, NAME_SIZE, SUBTITLE_SIZE] {
         face.set_pixel_size(pixel_size(size))?;
     }
@@ -503,41 +501,6 @@ fn collect_fonts(dir: &str, hits: &mut FontHits, walk: &mut fontpath::Walk) {
     if listed.is_err_and(|e| e != Error::from_errno(ENOENT)) {
         walk.unlisted();
     }
-}
-
-/// Map a font file read-only and return the mapping pointer and length. Font
-/// files are large and FreeType reads from the bytes for the Face's life, so a
-/// mapping (stable address) is the right backing rather than a moved buffer.
-fn mmap_file(path: &str) -> Result<(*mut core::ffi::c_void, usize)> {
-    let cp = fs::cpath(path)?;
-    let st = syscall::newfstatat(AT_FDCWD, &cp, 0)
-        .ok_or_else(|| Error::msg("failed to stat font file"))?;
-    let len = st.st_size as usize;
-    if len == 0 {
-        return Err(Error::msg("empty font file"));
-    }
-
-    let fd = syscall::openat(AT_FDCWD, &cp, O_RDONLY, 0);
-    if fd < 0 {
-        return Err(Error::from_errno(-fd));
-    }
-    let fd = Fd::new(fd);
-    // SAFETY: a read-only private mapping of the whole file; fd is open.
-    let ptr = unsafe {
-        syscall::mmap(
-            core::ptr::null_mut(),
-            len,
-            syscall::PROT_READ,
-            syscall::MAP_PRIVATE,
-            fd.as_raw_fd(),
-            0,
-        )
-    };
-    if syscall::mmap_failed(ptr) {
-        return Err(Error::from_errno(syscall::mmap_errno(ptr)));
-    }
-    // The fd closes when fd drops; the mapping keeps its pages.
-    Ok((ptr, len))
 }
 
 #[cfg(test)]
