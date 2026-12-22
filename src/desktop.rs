@@ -379,34 +379,13 @@ fn push_lower<const N: usize>(out: &mut ArrayString<N>, s: &str) {
 fn for_each_exec_arg(exec: &str, mut emit: impl FnMut(&str) -> Result<(), ()>) -> Result<(), ()> {
     let mut cur: ArrayString<ARG_CAP> = ArrayString::new();
     let mut has_arg = false;
+    // The quote character the scan is inside of.
+    let mut quote: Option<char> = None;
     let mut chars = exec.chars().peekable();
 
     while let Some(ch) = chars.next() {
-        match ch {
-            ' ' | '\t' => {
-                if has_arg {
-                    emit(cur.as_str())?;
-                    cur.clear();
-                    has_arg = false;
-                }
-            }
-            '"' => {
-                has_arg = true;
-                while let Some(qc) = chars.next() {
-                    match qc {
-                        '"' => break,
-                        '\\' => match chars.peek() {
-                            Some(&next @ ('"' | '`' | '$' | '\\')) => {
-                                cur.push(next)?;
-                                chars.next();
-                            }
-                            _ => cur.push('\\')?,
-                        },
-                        other => cur.push(other)?,
-                    }
-                }
-            }
-            '%' => match chars.peek() {
+        match (quote, ch) {
+            (_, '%') => match chars.peek() {
                 // %% is a literal percent sign.
                 Some('%') => {
                     chars.next();
@@ -414,16 +393,48 @@ fn for_each_exec_arg(exec: &str, mut emit: impl FnMut(&str) -> Result<(), ()>) -
                     has_arg = true;
                 }
                 // Every other field code (%f, %U, %i, ...) expands to nothing:
-                // the launcher has no file or URL to substitute. Only the code
-                // letter is consumed, so a lone % standing before a separator
-                // cannot swallow it and glue two arguments into one.
-                Some(&next) if next != ' ' && next != '\t' => {
+                // the launcher has no file or URL to substitute. A code is a
+                // letter, so a lone % cannot swallow a separator or a quote.
+                Some(next) if next.is_ascii_alphabetic() => {
                     chars.next();
                 }
                 _ => {}
             },
-            other => {
-                cur.push(other)?;
+            (None, ' ' | '\t') => {
+                if has_arg {
+                    emit(cur.as_str())?;
+                    cur.clear();
+                    has_arg = false;
+                }
+            }
+            (None, '"' | '\'') => {
+                quote = Some(ch);
+                has_arg = true;
+            }
+            (Some(open), _) if ch == open => quote = None,
+            // Outside quotes a backslash makes the next character an ordinary
+            // one. A percent sign still starts a field code after it.
+            (None, '\\') => {
+                has_arg = true;
+                match chars.peek() {
+                    Some('%') => {}
+                    Some(&next) => {
+                        cur.push(next)?;
+                        chars.next();
+                    }
+                    None => cur.push('\\')?,
+                }
+            }
+            // Between double quotes it does so only for these four.
+            (Some('"'), '\\') => match chars.peek() {
+                Some(&next @ ('"' | '`' | '$' | '\\')) => {
+                    cur.push(next)?;
+                    chars.next();
+                }
+                _ => cur.push('\\')?,
+            },
+            _ => {
+                cur.push(ch)?;
                 has_arg = true;
             }
         }
@@ -435,11 +446,12 @@ fn for_each_exec_arg(exec: &str, mut emit: impl FnMut(&str) -> Result<(), ()>) -
 }
 
 /// Tokenize an Exec value into an argument vector per the Desktop Entry spec
-/// quoting rules. Double quotes group an argument and backslash escapes the
-/// four reserved characters inside them; %% becomes a literal %, and the field
-/// codes (%f, %U, %i, ...) are dropped since the launcher has no file or URL
-/// to substitute. The result is exec'd directly, never through a shell, so
-/// shell metacharacters in a .desktop file are inert.
+/// quoting rules, and where the spec is silent, the way GLib does: single quotes
+/// group an argument as double quotes do, and a backslash outside quotes escapes
+/// the next character. %% becomes a literal %, and the field codes (%f, %U, %i,
+/// ...) are dropped, inside quotes as well, since the launcher has no file or URL
+/// to substitute. The result is exec'd directly, never through a shell, so shell
+/// metacharacters in a .desktop file are inert.
 ///
 /// Err when the value yields more arguments than MAX_ARGS. A truncated argv
 /// would exec a mangled command line, so the caller refuses the launch instead.
@@ -996,6 +1008,46 @@ Exec=myapp --new
     #[test]
     fn exec_argv_unescapes_reserved_chars_in_quotes() {
         assert_eq!(argv(r#"echo "a \"b\" $c""#), ["echo", r#"a "b" $c"#]);
+    }
+
+    /// Wine writes the path of a Start Menu shortcut with every backslash and
+    /// space escaped, once for the string value and once for the command line.
+    #[test]
+    fn a_wine_start_menu_path_stays_one_argument() {
+        let content = r#"[Desktop Entry]
+Type=Application
+Name=App
+Exec=env WINEPREFIX="/home/me/.wine" wine C:\\\\ProgramData\\\\Start\\ Menu\\\\App.lnk
+"#;
+        let entry = DesktopEntry::parse(content, "").expect("entry");
+        assert_eq!(
+            argv(&entry.exec),
+            [
+                "env",
+                "WINEPREFIX=/home/me/.wine",
+                "wine",
+                r"C:\ProgramData\Start Menu\App.lnk"
+            ]
+        );
+    }
+
+    #[test]
+    fn exec_argv_groups_single_quotes_literally() {
+        assert_eq!(argv(r#"sh -c 'a "b" \$c'"#), ["sh", "-c", r#"a "b" \$c"#]);
+        // Quotes of the other kind are ordinary characters inside either.
+        assert_eq!(argv(r#"sh -c "it's""#), ["sh", "-c", "it's"]);
+        assert_eq!(argv(r"it\'s"), ["it's"]);
+        assert_eq!(argv("app ''"), ["app", ""]);
+    }
+
+    #[test]
+    fn exec_argv_reads_percent_signs_inside_quotes() {
+        assert_eq!(argv("sh -c 'app %U'"), ["sh", "-c", "app "]);
+        assert_eq!(
+            argv(r#"browser "--app=https://a.b/%%2F""#),
+            ["browser", "--app=https://a.b/%2F"]
+        );
+        assert_eq!(argv(r#"app "100%" b"#), ["app", "100", "b"]);
     }
 
     #[test]
