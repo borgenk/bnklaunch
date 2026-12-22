@@ -420,7 +420,7 @@ impl<const N: usize> fmt::Display for ArrayString<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::arena::*;
     use core::fmt::Write;
 
     #[test]

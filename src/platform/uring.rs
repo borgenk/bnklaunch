@@ -266,6 +266,7 @@ impl Ring {
         // SAFETY: tail is kernel-written; the Acquire pairs with the kernel's
         // release so the cqe contents below are visible.
         let tail = unsafe { (*self.cq_ktail).load(Ordering::Acquire) };
+        // SAFETY: head is an atomic in the mapped ring that only this side writes.
         let head = unsafe { (*self.cq_khead).load(Ordering::Relaxed) };
         if head == tail {
             return None;

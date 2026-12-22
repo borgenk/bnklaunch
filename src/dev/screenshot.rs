@@ -29,7 +29,7 @@ const SCREENSHOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/screenshot
 /// input, most recent first. The first row is the selected one.
 const QUERY: &str = "";
 const RESULTS: [(&str, &str); 4] = [
-    ("Bnknotes", "bnknotes %f"),
+    ("Notes", "notes %f"),
     ("Steam", "steam %U"),
     ("Spotify", "spotify %U"),
     ("Discord", "discord"),

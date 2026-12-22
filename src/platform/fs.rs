@@ -289,7 +289,7 @@ impl ReadDir {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::fs::*;
 
     fn temp_base(tag: &str) -> String {
         format!(

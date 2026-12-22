@@ -17,7 +17,7 @@ pub fn apply(entries: &mut Catalog, deny: &[ArrayString<NAME_CAP>]) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::denylist::*;
     use crate::desktop::DesktopEntry;
     use crate::platform::arena::ArrayVec;
 

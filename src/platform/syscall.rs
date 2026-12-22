@@ -21,6 +21,9 @@
 
 #![allow(non_camel_case_types)]
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+compile_error!("bnklaunch talks to the kernel directly and supports only x86_64 Linux");
+
 use crate::platform::arena::ArrayVec;
 use crate::platform::error::{Error, Result};
 
@@ -1061,18 +1064,20 @@ pub fn mkdir(path: &CPath, mode: u32) -> i32 {
 /// measures the file without touching the offset the compositor shares with us
 /// through the passed keymap fd, so it is the safe way to size that mapping.
 pub fn fstat(fd: RawFd) -> Option<stat> {
-    // SAFETY: stat is a plain integer struct, so zeroed is a valid value the
-    // kernel then fills; the pointer is exclusively borrowed for this call.
+    // SAFETY: stat is a plain integer struct, so zeroed is a valid value.
     let mut st: stat = unsafe { core::mem::zeroed() };
+    // SAFETY: the kernel writes one stat through the pointer during the call,
+    // which borrows st exclusively.
     let r = unsafe { syscall2(nr::FSTAT, fd as usize, &mut st as *mut stat as usize) as i32 };
     if r < 0 { None } else { Some(st) }
 }
 
 /// Stat a path relative to dirfd, or None on error.
 pub fn newfstatat(dirfd: RawFd, path: &CPath, flags: i32) -> Option<stat> {
-    // SAFETY: stat is a plain integer struct, so zeroed is a valid value the
-    // kernel then fills; CPath is a valid C string the kernel only reads.
+    // SAFETY: stat is a plain integer struct, so zeroed is a valid value.
     let mut st: stat = unsafe { core::mem::zeroed() };
+    // SAFETY: the kernel reads path, a valid C string, and writes one stat
+    // through the pointer during the call, which borrows st exclusively.
     let r = unsafe {
         syscall4(
             nr::NEWFSTATAT,
@@ -1342,7 +1347,7 @@ pub unsafe fn cmsg_data(cmsg: *const cmsghdr) -> *mut u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::syscall::*;
 
     #[test]
     fn ignoring_sigpipe_turns_a_broken_pipe_write_into_epipe() {
@@ -1445,6 +1450,7 @@ mod tests {
         let name = CPath::new("test").expect("cpath");
         let fd = memfd_create(&name, MFD_CLOEXEC);
         assert!(fd >= 0, "memfd_create should succeed");
+        // SAFETY: fd was opened above and nothing else owns it.
         unsafe { syscall1(nr::CLOSE, fd as usize) };
     }
 }

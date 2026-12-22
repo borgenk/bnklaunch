@@ -6,9 +6,8 @@
 //! the modifier state from wl_keyboard.modifiers flows straight into
 //! xkb_state_update_mask.
 //!
-//! This answers only machine questions: which character does this key produce
-//! under the modifiers in effect, is Ctrl down. What a key means (that Ctrl and
-//! the V-position key are a paste) is the app's to decide, and lives there.
+//! It reports what a key types and whether Shift or Ctrl is down. Shortcuts such
+//! as paste are handled in the app.
 
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr::NonNull;
@@ -302,7 +301,7 @@ impl Drop for Xkb {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::xkb::*;
 
     /// The smallest keymap libxkbcommon will compile that still maps a key: the
     /// A-position key (evdev 30, which is xkb 38 once offset) types "a", or "A"

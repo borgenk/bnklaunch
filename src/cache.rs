@@ -363,7 +363,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::cache::*;
 
     fn entry(name: &str, exec: &str) -> DesktopEntry {
         DesktopEntry::new(name, exec).unwrap()

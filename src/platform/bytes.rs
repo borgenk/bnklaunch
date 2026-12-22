@@ -1,16 +1,16 @@
 //! Byte-scan primitives and the forward cursor the wire reader is built on.
 //!
-//! The scan is written branchlessly so the compiler autovectorises it (SSE2 on
+//! The scan is written branchlessly so the compiler autovectorizes it (SSE2 on
 //! x86-64) with no intrinsics and no dependency.
 
 /// The byte index of the first needle in hay, or None. A byte-equality position
-/// vectorises to a memchr-style scan.
+/// vectorizes to a memchr-style scan.
 pub fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
     hay.iter().position(|&b| b == needle)
 }
 
 /// The 64-bit FNV-1a hash of bytes: a fingerprint that changes when they do,
-/// not a defence against anyone choosing them.
+/// not a defense against anyone choosing them.
 pub fn fnv1a(bytes: &[u8]) -> u64 {
     fnv1a_extend(FNV1A_START, bytes)
 }
@@ -33,9 +33,9 @@ pub fn fnv1a_extend(hash: u64, bytes: &[u8]) -> u64 {
 ///
 /// That separation is load-bearing. The Wayland wire format is native-endian and
 /// the cache file is little-endian, so the two decoders are interchangeable only
-/// on a little-endian target. This program is exactly that (syscall.rs restricts
-/// it to Linux x86_64), but keeping the integer decoding in each wrapper means
-/// this cursor stays correct even if that ever changes.
+/// on a little-endian target. The program builds for no other, but keeping the
+/// integer decoding in each wrapper means this cursor stays correct even if that
+/// ever changes.
 pub struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
@@ -64,7 +64,7 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::bytes::*;
 
     #[test]
     fn find_byte_matches_position() {

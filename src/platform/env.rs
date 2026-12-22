@@ -64,7 +64,7 @@ unsafe fn cstr_bytes(ptr: *const u8) -> &'static [u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::env::*;
 
     #[test]
     fn var_matches_std_lookup() {

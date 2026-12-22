@@ -2,7 +2,7 @@
 //!
 //! Loads a system TrueType/OpenType font and renders anti-aliased text with
 //! alpha blending onto the pixel buffer. Glyph rasterization and metrics come
-//! from freetype.rs; this module owns font discovery, layout, and the blit.
+//! from FreeType; this module owns font discovery, layout, and the blit.
 
 use core::cell::RefCell;
 
@@ -375,8 +375,7 @@ fn blit_coverage(
     color: u32,
 ) {
     // The coverage is one byte per pixel, row-major and tightly packed. A glyph
-    // whose bitmap is short of that is not drawable; the cache only ever hands
-    // out a full one, so this is a guard, not a case.
+    // too large to rasterize has its size and no coverage, and draws nothing.
     if glyph_width == 0 || glyph_height == 0 || bitmap.len() < glyph_width * glyph_height {
         return;
     }

@@ -2,9 +2,9 @@
 //!
 //! FreeType handles the hard parts of turning a TrueType or OpenType outline
 //! into an anti-aliased coverage bitmap: hinting, scan conversion, and the
-//! per-size metrics layout needs. This module is the thin FFI layer over it,
-//! mirroring xkb.rs: a small extern "C" block, one struct that owns the C-side
-//! handles, a Drop impl, and methods that return owned data.
+//! per-size metrics layout needs. This module is the thin FFI layer over it: a
+//! small extern "C" block, one struct that owns the C-side handles, and methods
+//! that return owned data.
 //!
 //! Only one font is ever loaded, so the Face owns the library it came from, and
 //! dropping it frees the two in the order FreeType asks for.
@@ -318,13 +318,14 @@ impl Face {
         if err != 0 {
             return Glyph::empty();
         }
-        // SAFETY: the load succeeded, so face->glyph points at the populated
-        // slot. The borrow ends before any later FreeType call, so the slot is
-        // not mutated underneath it. coverage is copied out before returning.
+        // SAFETY: face is a valid FT_Face, and glyph is one of its fields.
         let slot = unsafe { (*self.face.as_ptr()).glyph };
         let Some(slot) = NonNull::new(slot) else {
             return Glyph::empty();
         };
+        // SAFETY: the load succeeded, so the slot is populated. The borrow ends
+        // before any later FreeType call, so it is not mutated underneath, and
+        // the coverage is copied out before returning.
         let slot = unsafe { slot.as_ref() };
         let advance = slot.advance.x as f32 / 64.0;
         // The blit treats coverage as one byte per pixel, which holds only for
@@ -350,12 +351,13 @@ impl Face {
     /// Ascent and descent at the current pixel size, in pixels. Descent is
     /// negative, matching the FreeType convention.
     pub fn line_metrics(&self) -> (f32, f32) {
-        // SAFETY: face is valid; face->size is non-null once a size is set,
-        // which the public callers always do first. The metrics are copied out.
+        // SAFETY: face is a valid FT_Face, and size is one of its fields.
         let size = unsafe { (*self.face.as_ptr()).size };
         let Some(size) = NonNull::new(size) else {
             return (0.0, 0.0);
         };
+        // SAFETY: size points at the face's active size, which lives as long as
+        // the face. No FreeType call runs before the metrics are copied out.
         let metrics = unsafe { &size.as_ref().metrics };
         (
             metrics.ascender as f32 / 64.0,

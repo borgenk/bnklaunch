@@ -204,7 +204,7 @@ pub fn parse_header(data: &[u8]) -> Result<(u32, u16, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::wire::*;
 
     /// A sink roomy enough for any request these tests build.
     type Buf = ArrayVec<u8, 1024>;

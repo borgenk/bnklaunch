@@ -37,7 +37,7 @@ impl Instant {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::time::*;
 
     #[test]
     fn elapsed_advances_monotonically() {

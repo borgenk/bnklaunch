@@ -450,7 +450,7 @@ impl Drop for Connection {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::conn::*;
     use crate::platform::protocol as proto;
 
     /// Everything the peer end can read right now.

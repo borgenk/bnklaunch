@@ -1,4 +1,4 @@
-//! PNG encoding, for the frame screenshot.rs writes out.
+//! PNG encoding, for the screenshot.
 //!
 //! Frames are ARGB8888 words and go out as 8-bit RGBA. The zlib stream is one
 //! deflate block in the fixed Huffman codes over an LZ77 pass: a large win on a
@@ -256,7 +256,7 @@ fn adler32(data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::dev::png::*;
 
     /// A little-endian bit reader over the deflate stream.
     struct Bits<'a> {

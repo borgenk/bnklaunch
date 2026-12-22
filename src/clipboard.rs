@@ -433,7 +433,7 @@ fn send_text(fd: RawFd, data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::clipboard::*;
 
     /// A pipe whose write end is filled with data and closed, standing in for a
     /// clipboard owner that hands over its text and finishes.

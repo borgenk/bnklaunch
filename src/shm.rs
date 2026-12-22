@@ -50,7 +50,8 @@ impl PixelBuffer {
             return Err(Error::from_errno(-result));
         }
 
-        // Memory map the file
+        // SAFETY: a new mapping at an address the kernel picks, over the whole
+        // of the file just sized to it. The result is checked below.
         let ptr = unsafe {
             sys::mmap(
                 core::ptr::null_mut(),
@@ -91,6 +92,9 @@ impl PixelBuffer {
     /// Get a mutable slice of the pixel data as u32 (ARGB values).
     pub fn pixels_u32(&mut self) -> &mut [u32] {
         let len = self.size / 4;
+        // SAFETY: ptr is the start of a page-aligned, writable mapping of size
+        // bytes that lives as long as self, any bit pattern is a u32, and the
+        // borrow of self keeps this the only slice over it.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr() as *mut u32, len) }
     }
 
@@ -177,9 +181,9 @@ impl PixelBuffer {
 
 impl Drop for PixelBuffer {
     fn drop(&mut self) {
-        unsafe {
-            let _ = sys::munmap(self.ptr.as_ptr() as *mut sys::c_void, self.size);
-        }
+        // SAFETY: ptr and size are the mapping made in new, unmapped once here.
+        // Every slice over it borrowed self, so none is left.
+        unsafe { sys::munmap(self.ptr.as_ptr() as *mut sys::c_void, self.size) };
     }
 }
 
@@ -210,7 +214,7 @@ fn memfd_create(name: &str) -> Result<Fd> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::shm::*;
 
     // PixelBuffer has no Debug impl, so the Result is matched, not unwrapped.
     fn expect_overflow(width: u32, height: u32) {

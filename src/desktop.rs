@@ -469,7 +469,8 @@ fn collect_all_paths(paths: &mut ArrayVec<ScanPath, MAX_ENTRIES>) -> error::Resu
 }
 
 /// Read and parse every discovered file, one at a time. Batching the reads
-/// through io_uring takes longer (see platform/uring.rs).
+/// through io_uring takes longer, since the first one starts a kernel worker
+/// pool.
 fn read_entries(paths: &[ScanPath], desktops: &str, out: &mut ArrayVec<DesktopEntry, MAX_ENTRIES>) {
     for path in paths {
         if let Some(entry) = DesktopEntry::from_file(path, desktops) {
@@ -673,7 +674,7 @@ pub fn search<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::desktop::*;
     use std::collections::HashSet;
 
     fn make_entry(name: &str, exec: &str) -> DesktopEntry {

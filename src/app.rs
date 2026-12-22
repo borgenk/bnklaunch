@@ -39,10 +39,8 @@ const K_CLOSE: u64 = 3;
 /// current one's.
 const K_PASTE: u64 = 1 << 32;
 
-/// What a key press means to the launcher.
-///
-/// The platform layer answers only machine questions (which character does this
-/// key type under these modifiers), so the meaning is assigned here.
+/// What a key press means to the launcher. The platform layer only reports the
+/// character a key types and the modifiers held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KeyAction {
     Char(char),
@@ -169,8 +167,8 @@ impl AppState {
     }
 }
 
-/// The launcher's entry logic. Wrapped by the C entry point in main.rs in the
-/// real build; called directly by tests through the std harness.
+/// The launcher's entry logic. Wrapped by the C entry point in the real build;
+/// called directly by tests through the std harness.
 pub(crate) fn run() -> Result<()> {
     // Writing to a pipe or socket whose peer has hung up raises SIGPIPE, and its
     // default action kills the process before any error path here runs. The
@@ -179,7 +177,7 @@ pub(crate) fn run() -> Result<()> {
     // mid-transfer would take the launcher down with it. Ignoring the signal
     // turns both into an EPIPE the code already handles.
     //
-    // The disposition survives exec, so launch.rs puts it back to default in the
+    // The disposition survives exec, so a launch puts it back to default in the
     // forked child; a launched application must keep the SIGPIPE its own
     // pipelines rely on.
     syscall::signal_disposition(syscall::SIGPIPE, syscall::SIG_IGN);

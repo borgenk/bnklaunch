@@ -12,17 +12,10 @@
 //! - **Input**: keyboard translation via libxkbcommon (xkb).
 //! - **Font**: FreeType rasterization (freetype).
 //!
-//! The layer is a clean leaf, and the point of keeping it one is that it could
-//! be lifted out whole: a module here may depend on other platform modules and
-//! on core, never on the app above it. Nothing in the language enforces that
-//! direction inside a single crate, so the test at the bottom does.
+//! A module here may use core and other platform modules, never the app above
+//! it. The test at the bottom checks this.
 //!
-//! Because the binary is no_std, this layer carries pieces a std program would
-//! not need to write: arena is the allocator's replacement, and fs, env, time,
-//! and uring are the runtime around it. What each answers is a machine question
-//! with a machine answer, which is what keeps them portable. Anything that
-//! decides what an answer *means* (that a key press is a paste, that a name is
-//! worth showing) belongs to the app.
+//! The binary is no_std, so this layer includes what std would provide.
 
 pub(crate) mod arena;
 pub(crate) mod bytes;
