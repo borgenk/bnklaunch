@@ -12,31 +12,50 @@
 //!
 //! What matters here is the launcher's own shape. It lives for seconds, so cold
 //! start dominates, and after that the only thing a user can feel is the time
-//! between a keystroke and the frame that answers it. The scenarios are the four
+//! between a keystroke and the frame that answers it. Four scenarios time the
 //! pieces of those two paths that are pure computation: parsing the desktop
 //! files found on disk, searching the catalog they produce, decoding the cache
 //! that lets a warm start skip both, and drawing one frame.
 //!
+//! Those run in a process that is already warm, so none of them sees what a new
+//! process pays to touch memory for the first time. The fifth, startup_pages,
+//! starts the release binary and counts its page faults. The count barely moves
+//! between runs, so it is held to a tighter margin than the timings.
+//!
 //! Update the baseline with `make perf-update`, and say in the commit message
 //! what moved and why.
 
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::desktop::{self, DesktopEntry, MAX_ENTRIES};
+use crate::dev::faults;
 
 /// Samples taken per scenario; the best one is kept.
 const SAMPLES: usize = 5;
 
 /// How much slower than the baseline a scenario may run before the gate fails.
 /// Wall-clock noise alone accounts for a good fraction of this.
-const REGRESSION_RATIO: f64 = 1.25;
+const TIME_RATIO: f64 = 1.25;
+
+/// How far past the baseline a page count may go. The count is steady from run to
+/// run; the room is for a library update that moves it by a few pages.
+const PAGES_RATIO: f64 = 1.1;
 
 const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/perf/baseline.txt");
 
-/// One measured scenario: nanoseconds for a single iteration of the work.
+/// Where the startup scenario keeps its home directory. Under the build folder,
+/// so cargo clean is what removes it.
+const PERF_HOME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/perf-home");
+
+/// One measured scenario: nanoseconds for a single iteration of the work, or
+/// pages for a single start.
 struct Measurement {
     name: &'static str,
-    ns_per_iter: f64,
+    value: f64,
+    unit: &'static str,
+    /// How far past its baseline the value may go.
+    allowed: f64,
 }
 
 /// Time f, keeping the best of SAMPLES samples of iters iterations each.
@@ -58,7 +77,60 @@ fn bench(name: &'static str, iters: u32, mut f: impl FnMut()) -> Measurement {
     }
     Measurement {
         name,
-        ns_per_iter: best,
+        value: best,
+        unit: "ns",
+        allowed: TIME_RATIO,
+    }
+}
+
+/// Count the page faults of a warm start of the release binary, up to the
+/// compositor connection. There is no compositor in the home it is given, so it
+/// exits there, with the font, the config, the cache and the catalog all loaded.
+fn startup_pages() -> Measurement {
+    let bin = std::env::var("BNKLAUNCH_BIN")
+        .expect("BNKLAUNCH_BIN names the release binary; make perf sets it");
+    let apps = format!("{PERF_HOME}/.local/share/applications");
+    std::fs::create_dir_all(&apps).expect("create the perf home");
+    for i in 0..64 {
+        std::fs::write(format!("{apps}/app{i}.desktop"), desktop_file(i)).expect("write app");
+    }
+
+    let start = || {
+        let before = faults::waited_children();
+        let status = Command::new(&bin)
+            .env_clear()
+            .env("HOME", PERF_HOME)
+            .env("XDG_CACHE_HOME", PERF_HOME)
+            .env("XDG_DATA_DIRS", PERF_HOME)
+            .env("XDG_RUNTIME_DIR", PERF_HOME)
+            .env("WAYLAND_DISPLAY", "no-compositor")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("start the release binary");
+        // The code main returns for an error. A crash has none.
+        assert_eq!(status.code(), Some(1), "no compositor to connect to");
+        faults::waited_children() - before
+    };
+
+    // The first start writes the cache the counted ones read. Without it the
+    // binary gave up before the work this counts, so one left by an earlier run
+    // goes first.
+    let cache = format!("{PERF_HOME}/bnklaunch/apps.bin");
+    let _ = std::fs::remove_file(&cache);
+    start();
+    assert!(
+        std::path::Path::new(&cache).exists(),
+        "the start failed early"
+    );
+    let best = (0..SAMPLES).map(|_| start()).min().unwrap_or_default();
+
+    Measurement {
+        name: "startup_pages",
+        value: best as f64,
+        unit: "pages",
+        allowed: PAGES_RATIO,
     }
 }
 
@@ -88,7 +160,7 @@ fn desktop_file(i: usize) -> String {
 
 /// A full catalog, the size the caps allow.
 fn catalog() -> desktop::Catalog {
-    let mut out = desktop::Catalog::new();
+    let mut out = desktop::Catalog::new().expect("catalog");
     for i in 0..MAX_ENTRIES {
         let name = format!("Application {i}");
         let exec = format!("/usr/bin/app{i} --flag %U");
@@ -119,7 +191,10 @@ fn measure_all() -> Vec<Measurement> {
     .expect("fixture font");
     let results = desktop::search(&entries, "app");
     let rows: Vec<&DesktopEntry> = results.iter().copied().collect();
-    let state = crate::app::AppState::new(desktop::Catalog::new(), Default::default());
+    let state = crate::app::AppState::new(
+        desktop::Catalog::new().expect("catalog"),
+        Default::default(),
+    );
     let caret = crate::ui::Caret {
         offset: 3,
         selection: None,
@@ -141,6 +216,8 @@ fn measure_all() -> Vec<Measurement> {
             ));
         }),
         // Warm start: the cache is decoded instead of the files being parsed.
+        // Each pass fills a catalog of its own, so this one does include the
+        // page faults a start takes, for a catalog at its full capacity.
         bench("cache_decode", 500, || {
             std::hint::black_box(crate::cache::decode(std::hint::black_box(&encoded)));
         }),
@@ -157,6 +234,7 @@ fn measure_all() -> Vec<Measurement> {
                 &crate::ui::Theme::DEFAULT,
             );
         }),
+        startup_pages(),
     ]
 }
 
@@ -181,12 +259,13 @@ fn read_baseline() -> std::collections::BTreeMap<String, f64> {
 
 fn write_baseline(measurements: &[Measurement]) {
     let mut text = String::from(
-        "# Best-of-5 nanoseconds per iteration, written by `make perf-update`.\n\
+        "# Best-of-5 nanoseconds per iteration, or page faults per start for\n\
+         # startup_pages, written by `make perf-update`.\n\
          # Machine-specific: a number from another box means nothing. What the\n\
          # gate checks is the ratio against these, on the box that wrote them.\n",
     );
     for m in measurements {
-        text.push_str(&format!("{} {:.0}\n", m.name, m.ns_per_iter));
+        text.push_str(&format!("{} {:.0}\n", m.name, m.value));
     }
     if let Some(dir) = std::path::Path::new(BASELINE).parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -209,16 +288,16 @@ fn scan_bench() {
     let fingerprint = crate::desktop::dirs_fingerprint();
     let fingerprint_us = start.elapsed().as_secs_f64() * 1e6;
 
-    let mut entries = crate::desktop::Catalog::new();
+    let mut entries = crate::desktop::Catalog::new().expect("catalog");
     let start = Instant::now();
-    crate::desktop::discover_entries(&mut entries);
+    crate::desktop::discover_entries(&mut entries).expect("discover");
     let discover_us = start.elapsed().as_secs_f64() * 1e6;
     let found = entries.len();
 
     // The same walk again, with everything now hot in the page cache. The gap
     // between the two is what the kernel had to fetch from disk.
     let start = Instant::now();
-    crate::desktop::discover_entries(&mut entries);
+    crate::desktop::discover_entries(&mut entries).expect("discover");
     let discover_warm_us = start.elapsed().as_secs_f64() * 1e6;
 
     let start = Instant::now();
@@ -259,7 +338,7 @@ fn scan_bench() {
         crate::platform::arena::ArrayString<{ crate::platform::fs::PATH_CAP }>,
         { crate::desktop::MAX_ENTRIES },
     > = crate::platform::arena::ArrayVec::new();
-    crate::desktop::collect_all_paths(&mut paths);
+    crate::desktop::collect_all_paths(&mut paths).expect("walk");
 
     // One reader per run, selected by the environment, so a caller can evict the
     // page cache between runs and time a genuinely cold read. Timing both in one
@@ -274,7 +353,7 @@ fn scan_bench() {
     let mut best_serial = f64::MAX;
     for _ in 0..samples {
         if only == "serial" {
-            let mut out = crate::desktop::Catalog::new();
+            let mut out = crate::desktop::Catalog::new().expect("catalog");
             let start = Instant::now();
             crate::desktop::read_entries(&paths, desktops, &mut out);
             best_serial = start.elapsed().as_secs_f64() * 1e6;
@@ -285,7 +364,7 @@ fn scan_bench() {
                 println!("  (no ring available)");
                 return;
             };
-            let mut out = crate::desktop::Catalog::new();
+            let mut out = crate::desktop::Catalog::new().expect("catalog");
             let start = Instant::now();
             crate::desktop::read_entries_batched(ring, &paths, desktops, &mut out);
             best_ring = start.elapsed().as_secs_f64() * 1e6;
@@ -293,13 +372,13 @@ fn scan_bench() {
         }
 
         if let Some(ring) = ring.as_mut() {
-            let mut out = crate::desktop::Catalog::new();
+            let mut out = crate::desktop::Catalog::new().expect("catalog");
             let start = Instant::now();
             crate::desktop::read_entries_batched(ring, &paths, desktops, &mut out);
             best_ring = best_ring.min(start.elapsed().as_secs_f64() * 1e6);
         }
 
-        let mut out = crate::desktop::Catalog::new();
+        let mut out = crate::desktop::Catalog::new().expect("catalog");
         let start = Instant::now();
         crate::desktop::read_entries(&paths, desktops, &mut out);
         best_serial = best_serial.min(start.elapsed().as_secs_f64() * 1e6);
@@ -368,44 +447,46 @@ mod tests {
             write_baseline(&measurements);
             println!("\nbaseline written to perf/baseline.txt\n");
             for m in &measurements {
-                println!("  {:<16} {:>12.0} ns", m.name, m.ns_per_iter);
+                println!("  {:<16} {:>12.0} {}", m.name, m.value, m.unit);
             }
             return;
         }
 
         println!();
         println!(
-            "  {:<16} {:>12} {:>12} {:>8}",
-            "scenario", "ns/iter", "baseline", "ratio"
+            "  {:<16} {:>12} {:<5} {:>12} {:>8}",
+            "scenario", "measured", "", "baseline", "ratio"
         );
 
         let mut regressed = Vec::new();
         for m in &measurements {
             match baseline.get(m.name) {
                 Some(&base) if base > 0.0 => {
-                    let ratio = m.ns_per_iter / base;
+                    let ratio = m.value / base;
                     println!(
-                        "  {:<16} {:>12.0} {:>12.0} {:>7.2}x{}",
+                        "  {:<16} {:>12.0} {:<5} {:>12.0} {:>7.2}x{}",
                         m.name,
-                        m.ns_per_iter,
+                        m.value,
+                        m.unit,
                         base,
                         ratio,
-                        if ratio > REGRESSION_RATIO {
-                            "  <-- "
-                        } else {
-                            ""
-                        }
+                        if ratio > m.allowed { "  <-- " } else { "" }
                     );
-                    if ratio > REGRESSION_RATIO {
+                    if ratio > m.allowed {
                         regressed.push(format!(
-                            "{}: {:.0} ns vs {:.0} ns baseline ({:.2}x)",
-                            m.name, m.ns_per_iter, base, ratio
+                            "{}: {:.0} {unit} vs {:.0} {unit} baseline ({:.2}x, {:.2}x allowed)",
+                            m.name,
+                            m.value,
+                            base,
+                            ratio,
+                            m.allowed,
+                            unit = m.unit
                         ));
                     }
                 }
                 _ => println!(
-                    "  {:<16} {:>12.0} {:>12} {:>8}",
-                    m.name, m.ns_per_iter, "-", "new"
+                    "  {:<16} {:>12.0} {:<5} {:>12} {:>8}",
+                    m.name, m.value, m.unit, "-", "new"
                 ),
             }
         }
@@ -413,7 +494,7 @@ mod tests {
 
         assert!(
             regressed.is_empty(),
-            "slower than the baseline by more than {REGRESSION_RATIO}x:\n  {}\n\n\
+            "past the baseline by more than is allowed:\n  {}\n\n\
              If the change is a deliberate trade, re-baseline with `make perf-update` \
              and say what moved in the commit message.",
             regressed.join("\n  ")

@@ -130,6 +130,7 @@ pub const PROT_READ: i32 = 0x1;
 pub const PROT_WRITE: i32 = 0x2;
 pub const MAP_SHARED: i32 = 0x01;
 pub const MAP_PRIVATE: i32 = 0x02;
+pub const MAP_ANONYMOUS: i32 = 0x20;
 /// Pre-fault the whole mapping at mmap time so the io_uring rings never take a
 /// page fault on the hot submit/complete path.
 pub const MAP_POPULATE: i32 = 0x8000;

@@ -830,7 +830,7 @@ impl Harness {
 /// Enough entries that every query the scenarios type fills the list, so only
 /// the first letter changes the window's height.
 fn catalog() -> Catalog {
-    let mut entries = Catalog::new();
+    let mut entries = Catalog::new().expect("catalog");
     for i in 0..12 {
         let name = format!("{}b tool {i:02}", "a".repeat(40));
         let entry = DesktopEntry::new(&name, "true").expect("entry");

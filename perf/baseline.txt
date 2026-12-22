@@ -1,7 +1,9 @@
-# Best-of-5 nanoseconds per iteration, written by `make perf-update`.
+# Best-of-5 nanoseconds per iteration, or page faults per start for
+# startup_pages, written by `make perf-update`.
 # Machine-specific: a number from another box means nothing. What the
 # gate checks is the ratio against these, on the box that wrote them.
-desktop_parse 33046
-search_1024 7397
-cache_decode 115513
-frame_draw 29200
+desktop_parse 29249
+search_1024 3951
+cache_decode 297393
+frame_draw 30667
+startup_pages 275

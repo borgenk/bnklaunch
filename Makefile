@@ -27,10 +27,9 @@ GLIBC_FLOOR := 2.36
 # cannot build (it needs -Zpanic_abort_tests). Clearing the encoded rustflags
 # drops that flag for any build that compiles the tests.
 #
-# RUST_MIN_STACK enlarges the stack of the threads libtest spawns. The heapless
-# catalog is a multi-hundred-KB fixed buffer that lives on the stack, and the
-# unoptimized test build moves it around without eliding copies, which overflows
-# the default test thread stack.
+# RUST_MIN_STACK enlarges the stack of the threads libtest spawns. Some tests put
+# catalog-sized arrays on the stack, and the unoptimized test build moves them
+# around without eliding copies, which overflows the default test thread stack.
 #
 # CARGO_UNSTABLE_BUILD_STD adds std back for the test build: the binary is no_std
 # (build-std = ["core"] in config), but the test harness and the tests use std.
@@ -119,14 +118,15 @@ test:
 # The performance gate: the scenarios in src/dev/perf.rs, timed and compared against
 # perf/baseline.txt. Built with optimizations, since timing a debug build says
 # nothing about the binary anyone runs. Single-threaded, so the samples are not
-# competing with each other for the machine.
-perf:
-	$(TEST_ENV) cargo test --profile perf -- --ignored --nocapture --test-threads=1 perf_gate
+# competing with each other for the machine. One scenario starts the release
+# binary itself, which BNKLAUNCH_BIN names.
+perf: build-release
+	BNKLAUNCH_BIN=$(RELEASE_BIN) $(TEST_ENV) cargo test --profile perf -- --ignored --nocapture --test-threads=1 perf_gate
 
 # Rewrite the baseline from this machine's numbers. Do this only for a change
 # whose cost is deliberate, and say in the commit message what moved and why.
-perf-update:
-	BNKLAUNCH_PERF_UPDATE=1 $(TEST_ENV) cargo test --profile perf -- --ignored --nocapture --test-threads=1 perf_gate
+perf-update: build-release
+	BNKLAUNCH_BIN=$(RELEASE_BIN) BNKLAUNCH_PERF_UPDATE=1 $(TEST_ENV) cargo test --profile perf -- --ignored --nocapture --test-threads=1 perf_gate
 
 # Where a cold start's time actually goes, measured against this machine's own
 # application directories. Prints, never fails: the numbers are specific to what

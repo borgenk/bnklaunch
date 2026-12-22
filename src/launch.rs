@@ -509,7 +509,7 @@ mod tests {
         let offered = |path: &str| {
             let mut btop = DesktopEntry::new("btop", "btop").expect("entry");
             btop.terminal = true;
-            let mut entries = Catalog::new();
+            let mut entries = Catalog::new().expect("catalog");
             entries
                 .push(DesktopEntry::new("Files", "nautilus").expect("entry"))
                 .expect("room");
@@ -552,7 +552,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let offered = |try_exec: &str, path: &str| {
-            let mut entries = Catalog::new();
+            let mut entries = Catalog::new().expect("catalog");
             let mut entry = DesktopEntry::new("Probe", "probe").expect("entry");
             entry.try_exec.push_str(try_exec).expect("fits");
             entries.push(entry).expect("room");

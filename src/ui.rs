@@ -449,7 +449,10 @@ mod tests {
             "/tests/fixtures/test-font.ttf"
         ))
         .expect("fixture font");
-        let state = AppState::new(desktop::Catalog::new(), Default::default());
+        let state = AppState::new(
+            desktop::Catalog::new().expect("catalog"),
+            Default::default(),
+        );
         let caret = Caret {
             offset: 0,
             selection: None,

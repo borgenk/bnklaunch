@@ -210,7 +210,7 @@ pub(crate) fn run() -> Result<()> {
             // The catalog stays empty here. A missing cache has no fingerprint
             // to match, so the refresh below always discovers; scanning here as
             // well would walk every application directory twice on a cold start.
-            entries = desktop::Catalog::new();
+            entries = desktop::Catalog::new()?;
             recents = cache::Recents::new();
             recents_offset = None;
         }
@@ -223,7 +223,7 @@ pub(crate) fn run() -> Result<()> {
     // gets shown.
     let fingerprint = desktop::dirs_fingerprint();
     if Some(fingerprint) != cache_fingerprint {
-        desktop::discover_entries(&mut entries);
+        desktop::discover_entries(&mut entries)?;
         if let Ok(offset) = cache::save(&entries, fingerprint, &recents) {
             recents_offset = Some(offset);
         }
@@ -740,7 +740,7 @@ mod tests {
     use crate::client::KeyRepeat;
 
     fn entries(names: &[(&str, &str)]) -> desktop::Catalog {
-        let mut out = desktop::Catalog::new();
+        let mut out = desktop::Catalog::new().expect("catalog");
         for (name, exec) in names {
             let _ = out.push(DesktopEntry::new(name, exec).expect("entry"));
         }

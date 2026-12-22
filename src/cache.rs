@@ -35,6 +35,7 @@ use crate::desktop::{Catalog, DesktopEntry, NAME_CAP, RESULT_CAP};
 use crate::platform::arena::{ArrayString, ArrayVec};
 use crate::platform::bytes::Cursor;
 use crate::platform::error::{Error, Result};
+use crate::platform::paged::PagedVec;
 use crate::platform::syscall::{self, AT_FDCWD, Fd, O_CLOEXEC, O_WRONLY, SEEK_SET};
 use crate::platform::{env, fs};
 
@@ -90,7 +91,7 @@ pub fn load() -> Option<Cached> {
 }
 
 fn load_from(path: &str) -> Option<Cached> {
-    let mut data: ArrayVec<u8, CACHE_MAX> = ArrayVec::new();
+    let mut data: PagedVec<u8, CACHE_MAX> = PagedVec::new().ok()?;
     if fs::read_file(path, &mut data).is_err() {
         return None;
     }
@@ -216,8 +217,8 @@ pub(crate) fn encode(
     entries: &[DesktopEntry],
     fingerprint: u64,
     recents: &[ArrayString<NAME_CAP>],
-) -> Result<(ArrayVec<u8, CACHE_MAX>, u64)> {
-    let mut out: ArrayVec<u8, CACHE_MAX> = ArrayVec::new();
+) -> Result<(PagedVec<u8, CACHE_MAX>, u64)> {
+    let mut out: PagedVec<u8, CACHE_MAX> = PagedVec::new()?;
     write_bytes(&mut out, MAGIC)?;
     write_bytes(&mut out, &[VERSION])?;
     write_bytes(&mut out, &fingerprint.to_le_bytes())?;
@@ -270,7 +271,7 @@ pub(crate) fn decode(data: &[u8]) -> Option<Cached> {
     // count is untrusted; the catalog has a fixed cap, so a corrupt header
     // cannot request an unbounded allocation. Records past the cap are still
     // read to keep the stream aligned, just not stored.
-    let mut entries = Catalog::new();
+    let mut entries = Catalog::new().ok()?;
     for _ in 0..count {
         let name = r.string()?;
         let exec = r.string()?;
@@ -377,7 +378,7 @@ mod tests {
         entries: &[DesktopEntry],
         fingerprint: u64,
         recents: &[ArrayString<NAME_CAP>],
-    ) -> ArrayVec<u8, CACHE_MAX> {
+    ) -> PagedVec<u8, CACHE_MAX> {
         encode(entries, fingerprint, recents).expect("encode").0
     }
 
@@ -660,6 +661,30 @@ mod tests {
         let len = std::fs::metadata(&path).expect("metadata").len();
         let block = encode_recents(&names(&["X"])).expect("encode recents");
         assert_eq!(len, offset + block.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start with a few applications pays for those, not for the catalog's
+    /// capacity. The load runs on a thread of its own, whose stack is untouched
+    /// the way a new process's is, so an array put there is counted in full.
+    #[test]
+    fn loading_a_small_cache_costs_few_pages() {
+        let dir = temp_dir("pages");
+        let path = format!("{dir}/apps.bin");
+        let entries = vec![entry("Firefox", "firefox"), entry("GIMP", "gimp")];
+        save_to(&path, &entries, 1, &[]).expect("save");
+
+        let faulted = std::thread::spawn(move || {
+            let before = crate::dev::faults::this_thread();
+            let loaded = load_from(&path).expect("load");
+            let faulted = crate::dev::faults::this_thread() - before;
+            assert_eq!(loaded.entries.len(), 2);
+            faulted
+        })
+        .join()
+        .expect("load thread");
+        assert!(faulted < 100, "{faulted} faults to load two entries");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

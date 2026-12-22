@@ -5,7 +5,9 @@
 
 use crate::platform::arena::{ArrayString, ArrayVec};
 use crate::platform::bytes;
+use crate::platform::error;
 use crate::platform::fs::{ScanPath, join};
+use crate::platform::paged::PagedVec;
 use crate::platform::syscall::{DT_DIR, DT_LNK, DT_REG};
 use crate::platform::{env, fs};
 #[cfg(test)]
@@ -38,10 +40,9 @@ pub const ARG_CAP: usize = EXEC_CAP;
 pub const MAX_ARGS: usize = 32;
 /// Byte capacity of the rendered command-line subtitle under a result.
 pub const SUBTITLE_CAP: usize = 320;
-/// Most desktop entries the catalog holds; extras past this are dropped. With no
-/// allocator the catalog is one fixed array of entries, and it lives on the
-/// stack, so this is kept modest while staying well above the number of
-/// applications any real system installs.
+/// Most desktop entries the catalog holds; extras past this are dropped. Well
+/// above the number of applications any real system installs, and the room past
+/// the ones it does costs nothing (see PagedVec).
 pub const MAX_ENTRIES: usize = 1024;
 /// Most results search or recents resolution return. Only the first handful
 /// are ever displayed, so this is comfortably above what the UI shows.
@@ -68,8 +69,8 @@ const FILE_SLOT: usize = 16 * 1024;
 #[cfg(test)]
 pub(crate) const RING_ENTRIES: u32 = (BATCH * 2) as u32;
 
-/// The discovered set of applications, held inline without a heap.
-pub type Catalog = ArrayVec<DesktopEntry, MAX_ENTRIES>;
+/// The discovered set of applications.
+pub type Catalog = PagedVec<DesktopEntry, MAX_ENTRIES>;
 
 /// The Type key of a desktop entry. Only Application entries are launchable;
 /// Link and Directory entries (and anything unrecognized) are skipped.
@@ -467,28 +468,30 @@ pub fn exec_subtitle(exec: &str, out: &mut ArrayString<SUBTITLE_CAP>) {
 }
 
 /// Discover all desktop entries from XDG data directories into out, replacing
-/// its previous contents.
-pub fn discover_entries(out: &mut ArrayVec<DesktopEntry, MAX_ENTRIES>) {
+/// its previous contents. Fails when there is no memory for the walk. A directory
+/// or a file that cannot be read is skipped.
+pub fn discover_entries(out: &mut Catalog) -> error::Result<()> {
     out.clear();
 
     // Walk the directories first and collect the paths. The walk is inherently
     // serial (a directory has to be read before its files are known), but the
     // reads that follow are not: a few hundred small files, none of which cares
     // about the others.
-    let mut paths: ArrayVec<ScanPath, MAX_ENTRIES> = ArrayVec::new();
-    collect_all_paths(&mut paths);
+    let mut paths: PagedVec<ScanPath, MAX_ENTRIES> = PagedVec::new()?;
+    collect_all_paths(&mut paths)?;
     read_entries(&paths, current_desktops(), out);
 
     // Sort alphabetically by name, on the lowercased key each entry carries.
     out.as_mut_slice()
         .sort_unstable_by(|a, b| a.name_lower.as_str().cmp(b.name_lower.as_str()));
+    Ok(())
 }
 
 /// The path of every desktop file the data dirs offer, deduplicated by id in
 /// precedence order. The walk half of a scan, split out from the reading half so
 /// the bench can time the reading on its own.
-pub(crate) fn collect_all_paths(paths: &mut ArrayVec<ScanPath, MAX_ENTRIES>) {
-    let mut seen_ids: ArrayVec<ArrayString<ID_CAP>, MAX_ENTRIES> = ArrayVec::new();
+pub(crate) fn collect_all_paths(paths: &mut ArrayVec<ScanPath, MAX_ENTRIES>) -> error::Result<()> {
+    let mut seen_ids: PagedVec<ArrayString<ID_CAP>, MAX_ENTRIES> = PagedVec::new()?;
     let mut dirs: ArrayVec<ScanPath, MAX_DATA_DIRS> = ArrayVec::new();
     get_data_dirs(&mut dirs);
     for dir in dirs.iter() {
@@ -498,6 +501,7 @@ pub(crate) fn collect_all_paths(paths: &mut ArrayVec<ScanPath, MAX_ENTRIES>) {
             collect_paths(&apps_dir, &apps_dir, &mut seen_ids, paths);
         }
     }
+    Ok(())
 }
 
 /// Read and parse every discovered file, one at a time: open, read, close,

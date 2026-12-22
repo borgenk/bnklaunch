@@ -73,7 +73,7 @@ fn frame(font: &Font) -> (Vec<u32>, u32, u32) {
         .collect();
     let rows: Vec<&DesktopEntry> = entries.iter().collect();
 
-    let state = AppState::new(Catalog::new(), Default::default());
+    let state = AppState::new(Catalog::new().expect("catalog"), Default::default());
     let caret = Caret {
         offset: QUERY.chars().count(),
         selection: None,

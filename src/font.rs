@@ -10,6 +10,7 @@ use crate::platform::arena::ArrayVec;
 use crate::platform::error::{Error, Result};
 use crate::platform::freetype;
 use crate::platform::fs::ScanPath;
+use crate::platform::paged::PagedVec;
 use crate::platform::syscall::{self, AT_FDCWD, DT_DIR, DT_LNK, DT_REG, Fd, O_RDONLY};
 use crate::platform::{env, fs};
 use crate::shm;
@@ -63,15 +64,15 @@ struct Cached {
 /// the caret would drift away from the text it is supposed to sit in.
 struct GlyphCache {
     slots: [Option<Cached>; GLYPH_SLOTS],
-    ink: ArrayVec<u8, INK_CAP>,
+    ink: PagedVec<u8, INK_CAP>,
 }
 
 impl GlyphCache {
-    fn new() -> Self {
-        Self {
+    fn new() -> Result<Self> {
+        Ok(Self {
             slots: [None; GLYPH_SLOTS],
-            ink: ArrayVec::new(),
-        }
+            ink: PagedVec::new()?,
+        })
     }
 
     /// Which slot a glyph belongs in. Characters used together (a run of ASCII)
@@ -245,7 +246,7 @@ impl Font {
         let face = freetype::Face::from_mmap(ptr, len)?;
         let font = Self {
             face,
-            cache: RefCell::new(GlyphCache::new()),
+            cache: RefCell::new(GlyphCache::new()?),
         };
         // Confirm the face can be set to every UI size now. The layout and
         // render paths set the size but cannot surface a failure, so a face

@@ -3,8 +3,8 @@
 //!
 //! - **Foundation**: raw x86_64 Linux syscalls (syscall), the minimal error type
 //!   (error), fixed-capacity collections standing in for Vec and String (arena),
-//!   filesystem helpers (fs), environment access (env), and the monotonic clock
-//!   (time).
+//!   a mapping of its own for the large ones (paged), filesystem helpers (fs),
+//!   environment access (env), and the monotonic clock (time).
 //! - **Event loop**: an io_uring instance with mapped submission and completion
 //!   rings (uring).
 //! - **Wayland**: the wire codec (wire), the connection (conn), and the
@@ -31,6 +31,7 @@ pub(crate) mod env;
 pub(crate) mod error;
 pub(crate) mod freetype;
 pub(crate) mod fs;
+pub(crate) mod paged;
 pub(crate) mod protocol;
 pub(crate) mod syscall;
 pub(crate) mod time;

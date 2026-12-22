@@ -26,7 +26,7 @@ mod tests {
     }
 
     fn catalog(names: &[&str]) -> Catalog {
-        let mut c = Catalog::new();
+        let mut c = Catalog::new().unwrap();
         for n in names {
             c.push(entry(n)).unwrap();
         }
