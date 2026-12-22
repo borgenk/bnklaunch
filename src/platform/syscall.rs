@@ -274,16 +274,8 @@ pub const IORING_FEAT_SINGLE_MMAP: u32 = 1;
 /// Feature bit for IORING_ENTER_EXT_ARG, from Linux 5.11.
 pub const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
 
-// io_uring operation codes used here.
-pub const IORING_OP_NOP: u8 = 0;
+/// io_uring operation code for a one-shot poll.
 pub const IORING_OP_POLL_ADD: u8 = 6;
-pub const IORING_OP_OPENAT: u8 = 18;
-pub const IORING_OP_CLOSE: u8 = 19;
-pub const IORING_OP_READ: u8 = 22;
-
-/// sqe flag: this entry links to the next, which only starts once this one
-/// completes successfully. Used to chain openat then read then close.
-pub const IOSQE_IO_LINK: u8 = 1 << 2;
 
 /// C void type alias
 pub type c_void = core::ffi::c_void;

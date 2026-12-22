@@ -332,62 +332,7 @@ fn scan_bench() {
         decode_us, discover_warm_us
     );
 
-    // The two ways of reading the files a walk found, measured against each
-    // other on the same machine at the same moment. Everything else about the
-    // scan is identical, so the difference is the reading and nothing else.
-    let mut paths: crate::platform::arena::ArrayVec<
-        crate::platform::arena::ArrayString<{ crate::platform::fs::PATH_CAP }>,
-        { crate::desktop::MAX_ENTRIES },
-    > = crate::platform::arena::ArrayVec::new();
-    crate::desktop::collect_all_paths(&mut paths).expect("walk");
-
-    // One reader per run, selected by the environment, so a caller can evict the
-    // page cache between runs and time a genuinely cold read. Timing both in one
-    // process is only honest when the files are already hot, because whichever
-    // ran first would have warmed them for the other.
-    let only = std::env::var("BNKLAUNCH_SCAN_MODE").unwrap_or_default();
-    let samples = if only.is_empty() { SAMPLES } else { 1 };
-
-    let desktops = crate::desktop::current_desktops();
-    let mut ring = crate::platform::uring::Ring::new(crate::desktop::RING_ENTRIES).ok();
-    let mut best_ring = f64::MAX;
-    let mut best_serial = f64::MAX;
-    for _ in 0..samples {
-        if only == "serial" {
-            let mut out = crate::desktop::Catalog::new().expect("catalog");
-            let start = Instant::now();
-            crate::desktop::read_entries(&paths, desktops, &mut out);
-            best_serial = start.elapsed().as_secs_f64() * 1e6;
-            continue;
-        }
-        if only == "ring" {
-            let Some(ring) = ring.as_mut() else {
-                println!("  (no ring available)");
-                return;
-            };
-            let mut out = crate::desktop::Catalog::new().expect("catalog");
-            let start = Instant::now();
-            crate::desktop::read_entries_batched(ring, &paths, desktops, &mut out);
-            best_ring = start.elapsed().as_secs_f64() * 1e6;
-            continue;
-        }
-
-        if let Some(ring) = ring.as_mut() {
-            let mut out = crate::desktop::Catalog::new().expect("catalog");
-            let start = Instant::now();
-            crate::desktop::read_entries_batched(ring, &paths, desktops, &mut out);
-            best_ring = best_ring.min(start.elapsed().as_secs_f64() * 1e6);
-        }
-
-        let mut out = crate::desktop::Catalog::new().expect("catalog");
-        let start = Instant::now();
-        crate::desktop::read_entries(&paths, desktops, &mut out);
-        best_serial = best_serial.min(start.elapsed().as_secs_f64() * 1e6);
-    }
-
-    // What a ring costs simply to exist, which is all the event loop pays for
-    // one: nothing it submits there can block, so no kernel worker pool is ever
-    // stood up. This is the setup syscall and the ring mappings, and no more.
+    // What the event loop pays for its ring: the setup call and the mappings.
     let mut best_setup = f64::MAX;
     for _ in 0..SAMPLES {
         let start = Instant::now();
@@ -399,33 +344,15 @@ fn scan_bench() {
     }
     if best_setup < f64::MAX {
         println!();
-        println!(
-            "  {:<28} {:>10.0} us",
-            "Ring::new, nothing blocking", best_setup
-        );
+        println!("  {:<28} {:>10.0} us", "event loop ring setup", best_setup);
     }
 
-    println!();
-    println!(
-        "  reading the {} files a walk found, best of {SAMPLES}",
-        paths.len()
-    );
-    println!("  {:<28} {:>10.0} us", "one at a time", best_serial);
-    if ring.is_some() {
-        println!(
-            "  {:<28} {:>10.0} us",
-            "batched through the ring", best_ring
-        );
-        println!("  {:<28} {:>9.2}x", "ratio", best_ring / best_serial);
-    } else {
-        println!("  (no ring available on this kernel)");
-    }
     println!();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::dev::perf::*;
 
     /// Print where a cold start's time goes. Never fails; `make scan-bench`
     /// runs it.

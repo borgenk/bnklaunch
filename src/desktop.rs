@@ -10,8 +10,6 @@ use crate::platform::fs::{ScanPath, join};
 use crate::platform::paged::PagedVec;
 use crate::platform::syscall::{DT_DIR, DT_LNK, DT_REG};
 use crate::platform::{env, fs};
-#[cfg(test)]
-use crate::platform::{syscall, uring};
 
 /// Most XDG data directories scanned for applications.
 const MAX_DATA_DIRS: usize = 16;
@@ -49,25 +47,6 @@ pub const MAX_ENTRIES: usize = 1024;
 pub const RESULT_CAP: usize = 32;
 /// Byte capacity of a desktop file ID (the flattened relative path).
 const ID_CAP: usize = 256;
-
-/// Files read from the ring in one batch, and the bytes reserved for each.
-///
-/// A desktop file runs to a couple of kilobytes; the largest on a full desktop
-/// is a few tens, and one that fills its slot is re-read whole rather than
-/// parsed from a buffer that may have been cut short. The batch and the slot
-/// together set the scratch buffer, at half a megabyte.
-///
-/// Only the bench uses these: reading the files through the ring is measurably
-/// slower than reading them one at a time (see read_entries).
-#[cfg(test)]
-const BATCH: usize = 32;
-#[cfg(test)]
-const FILE_SLOT: usize = 16 * 1024;
-
-/// Submission queue depth for the scan's ring: a batch costs one open per file,
-/// then a read and a close per file that opened.
-#[cfg(test)]
-pub(crate) const RING_ENTRIES: u32 = (BATCH * 2) as u32;
 
 /// The discovered set of applications.
 pub type Catalog = PagedVec<DesktopEntry, MAX_ENTRIES>;
@@ -485,10 +464,6 @@ pub fn exec_subtitle(exec: &str, out: &mut ArrayString<SUBTITLE_CAP>) {
 pub fn discover_entries(out: &mut Catalog) -> error::Result<()> {
     out.clear();
 
-    // Walk the directories first and collect the paths. The walk is inherently
-    // serial (a directory has to be read before its files are known), but the
-    // reads that follow are not: a few hundred small files, none of which cares
-    // about the others.
     let mut paths: PagedVec<ScanPath, MAX_ENTRIES> = PagedVec::new()?;
     collect_all_paths(&mut paths)?;
     read_entries(&paths, current_desktops(), out);
@@ -500,9 +475,8 @@ pub fn discover_entries(out: &mut Catalog) -> error::Result<()> {
 }
 
 /// The path of every desktop file the data dirs offer, deduplicated by id in
-/// precedence order. The walk half of a scan, split out from the reading half so
-/// the bench can time the reading on its own.
-pub(crate) fn collect_all_paths(paths: &mut ArrayVec<ScanPath, MAX_ENTRIES>) -> error::Result<()> {
+/// precedence order.
+fn collect_all_paths(paths: &mut ArrayVec<ScanPath, MAX_ENTRIES>) -> error::Result<()> {
     let mut seen_ids: PagedVec<ArrayString<ID_CAP>, MAX_ENTRIES> = PagedVec::new()?;
     let mut dirs: ArrayVec<ScanPath, MAX_DATA_DIRS> = ArrayVec::new();
     get_data_dirs(&mut dirs);
@@ -516,101 +490,12 @@ pub(crate) fn collect_all_paths(paths: &mut ArrayVec<ScanPath, MAX_ENTRIES>) -> 
     Ok(())
 }
 
-/// Read and parse every discovered file, one at a time: open, read, close,
-/// parse, next.
-///
-/// This looks like the obvious candidate for io_uring: a few hundred small
-/// independent files, order irrelevant, three syscalls apiece. The ring can do
-/// exactly that, and uring::read_files does, in a couple of submissions instead
-/// of eight hundred syscalls. It was measured, and it is much slower.
-///
-/// The first file operation a ring performs costs 12 to 20 ms, once per process.
-/// io_uring hands an operation that would block to a kernel worker pool, and
-/// standing that pool up is not cheap. A long-lived program does not care: a
-/// database amortizes it over millions of operations. A launcher starts, scans
-/// once, shows a window, and exits, so it pays that cost in full, on the cold
-/// start it was meant to speed up, and it is ten times the entire scan.
-///
-/// Reading the same files one at a time takes 1.2 to 1.7 ms, first time or not.
-/// Once the pool is warm the ring roughly matches it (1.4 ms), which is the
-/// other half of the answer: even at its best it wins nothing here, because the
-/// syscalls were never what the scan was spending its time on. The kernel-side
-/// path walk in openat is, and io_uring does that walk too.
-///
-/// The capability stays in the platform layer, tested, because the finding is
-/// worth being able to re-check. `make scan-bench` times both against each
-/// other.
-pub(crate) fn read_entries(
-    paths: &[ScanPath],
-    desktops: &str,
-    out: &mut ArrayVec<DesktopEntry, MAX_ENTRIES>,
-) {
+/// Read and parse every discovered file, one at a time. Batching the reads
+/// through io_uring takes longer (see platform/uring.rs).
+fn read_entries(paths: &[ScanPath], desktops: &str, out: &mut ArrayVec<DesktopEntry, MAX_ENTRIES>) {
     for path in paths {
         if let Some(entry) = DesktopEntry::from_file(path, desktops) {
             let _ = out.push(entry);
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn read_entries_batched(
-    ring: &mut uring::Ring,
-    paths: &[ScanPath],
-    desktops: &str,
-    out: &mut ArrayVec<DesktopEntry, MAX_ENTRIES>,
-) {
-    // One slot per file in the batch. A slot holds any desktop file worth the
-    // name: they run to a couple of kilobytes, and the largest on a full desktop
-    // is a few tens. A file that fills its slot might have been cut short, so it
-    // is read again the plain way rather than parsed from a maybe-truncated
-    // buffer.
-    let mut bufs: ArrayVec<u8, { BATCH * FILE_SLOT }> = ArrayVec::new();
-    for _ in 0..BATCH * FILE_SLOT {
-        let _ = bufs.push(0);
-    }
-    let mut lens = [0usize; BATCH];
-
-    for chunk in paths.chunks(BATCH) {
-        let mut cpaths: ArrayVec<syscall::CPath, BATCH> = ArrayVec::new();
-        for path in chunk {
-            match syscall::CPath::new(path) {
-                Some(cp) => {
-                    let _ = cpaths.push(cp);
-                }
-                None => break, // a path with an interior NUL is not a path
-            }
-        }
-        if cpaths.len() != chunk.len() {
-            continue;
-        }
-
-        if uring::read_files(ring, &cpaths, &mut bufs, FILE_SLOT, &mut lens).is_err() {
-            // The batch did not go through; read it the plain way rather than
-            // drop the applications in it.
-            for path in chunk {
-                if let Some(entry) = DesktopEntry::from_file(path, desktops) {
-                    let _ = out.push(entry);
-                }
-            }
-            continue;
-        }
-
-        for (i, path) in chunk.iter().enumerate() {
-            let len = lens[i];
-            if len == 0 {
-                continue; // unopenable or empty
-            }
-            let entry = if len == FILE_SLOT {
-                // It filled the slot, so it may have more to give. Read it whole.
-                DesktopEntry::from_file(path, desktops)
-            } else {
-                core::str::from_utf8(&bufs[i * FILE_SLOT..i * FILE_SLOT + len])
-                    .ok()
-                    .and_then(|content| DesktopEntry::parse(content, desktops))
-            };
-            if let Some(entry) = entry {
-                let _ = out.push(entry);
-            }
         }
     }
 }
