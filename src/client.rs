@@ -621,7 +621,12 @@ impl Client {
                     self.pointer.shape = None;
                     self.update_pointer_shape()?;
                 }
-                proto::wl_pointer::EV_LEAVE => {}
+                // The release of a button still held goes to whoever has the
+                // pointer now, so the press ends here.
+                proto::wl_pointer::EV_LEAVE => {
+                    self.pointer.button_pressed = false;
+                    self.pointer.dragging = false;
+                }
                 proto::wl_pointer::EV_MOTION => {
                     let mut r = msg.reader();
                     let _time = r.u32()?;

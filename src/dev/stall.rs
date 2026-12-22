@@ -9,7 +9,7 @@
 //! The scenarios measure and print; they do not judge. stall_report runs them
 //! all, and it needs a kernel that allows io_uring. The tests at the end use the
 //! same harness for what only the running loop shows: a second press of the
-//! hotkey closing the launcher.
+//! hotkey closing the launcher, and what a press of the mouse button does.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc;
@@ -571,6 +571,23 @@ impl Peer {
                 Arg::Int(x * 256),
                 Arg::Int(y * 256),
             ],
+        );
+    }
+
+    fn pointer_leave(&mut self) {
+        let serial = self.next_serial();
+        self.send(
+            self.pointer,
+            proto::wl_pointer::EV_LEAVE,
+            &[Arg::Uint(serial), Arg::Object(self.surface)],
+        );
+    }
+
+    fn motion(&mut self, x: i32, y: i32) {
+        self.send(
+            self.pointer,
+            proto::wl_pointer::EV_MOTION,
+            &[Arg::Uint(0), Arg::Int(x * 256), Arg::Int(y * 256)],
         );
     }
 
@@ -1358,4 +1375,30 @@ fn a_second_press_while_a_launch_waits_for_a_paste_cancels_it() {
     assert_eq!(out.result, Ok(()));
     assert!(!out.launch);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A press whose release went to another window is over when the pointer leaves.
+/// Moving back over the text with no button held selects nothing, so the next
+/// letter is added to the text and replaces none of it.
+#[test]
+fn a_press_ends_when_the_pointer_leaves() {
+    if Ring::new(8).is_err() {
+        return;
+    }
+    let mut h = Harness::start("pointer-leave");
+    h.tap(KEY_A);
+    h.tap(KEY_B);
+    h.peer.pointer_enter(16, 27);
+    h.peer.button(true);
+    h.peer.pump_for(Duration::from_millis(30));
+    h.peer.pointer_leave();
+    h.peer.pointer_enter(16, 27);
+    h.peer.motion(300, 27);
+    h.peer.pump_for(Duration::from_millis(30));
+    h.tap(KEY_B);
+    h.peer.pump_for(Duration::from_millis(30));
+
+    let out = h.finish().expect("the launcher did not close");
+    assert_eq!(out.result, Ok(()));
+    assert_eq!(out.text, "bab");
 }
