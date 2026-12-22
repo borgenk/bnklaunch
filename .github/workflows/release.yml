@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -84,6 +84,8 @@ jobs:
     name: Build and publish
     needs: [gate, flatpak]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # Build inside Debian 12, so the binary needs no glibc newer than its 2.36.
     container: debian:12
     timeout-minutes: 30
