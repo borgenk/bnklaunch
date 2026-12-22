@@ -3,6 +3,7 @@
 
 use crate::app::{AppState, InputAction, normalize_url, parse_action};
 use crate::desktop::{self, DesktopEntry};
+use crate::font::Overflow;
 use crate::launch::URL_CAP;
 use crate::platform::arena;
 use crate::{font, shm};
@@ -101,10 +102,13 @@ const INPUT_BOX_H: u32 = 54;
 /// edge.
 pub(crate) const TEXT_X: u32 = 15;
 
-/// Right edge of every text run, as a width from TEXT_X. The trailing gutter is
-/// the wider of the two, so a name that fills the row stops well short of the
-/// window edge.
+/// Right edge of a result row's text, as a width from TEXT_X. The trailing
+/// gutter is the wider of the two, so a name that fills the row stops well short
+/// of the window edge.
 pub(crate) const TEXT_W: u32 = WINDOW_WIDTH - TEXT_X - 115;
+
+/// Width of the input's text, with the same padding on both sides.
+const INPUT_W: u32 = WINDOW_WIDTH - 2 * TEXT_X;
 
 /// Width of the caret.
 const CARET_W: u32 = 2;
@@ -150,40 +154,30 @@ pub(crate) fn input_box_contains(x: f64, y: f64) -> bool {
     y >= 0.0 && y < INPUT_BOX_H as f64 && x >= TEXT_X as f64 && x < WINDOW_WIDTH as f64
 }
 
-/// Split the text at a char offset.
-fn split_at_char(text: &str, offset: usize) -> (&str, &str) {
-    let byte = text
-        .char_indices()
-        .nth(offset)
-        .map_or(text.len(), |(i, _)| i);
-    text.split_at(byte)
+/// How far to scroll the input, in pixels, so that the caret is inside the
+/// field. It moves from where it was only as far as it has to, so the text
+/// stands still while the caret moves within the field.
+pub(crate) fn scroll_to_caret(font: &font::Font, text: &str, caret: usize, scroll: u32) -> u32 {
+    let room = INPUT_W - CARET_W;
+    let x_at = |offset| font.x_at_char_offset(text, offset, font::INPUT_SIZE) as u32;
+    let caret_x = x_at(caret);
+    // Less leaves the caret past the right edge. More leaves it past the left
+    // one, or the field partly empty at the end of the text.
+    let least = caret_x.saturating_sub(room);
+    let most = x_at(text.chars().count()).saturating_sub(room).min(caret_x);
+    scroll.min(most).max(least)
 }
 
-/// The first char of the input to draw, so that the caret is inside the field.
-/// It moves from where it was only as far as it has to, so the text stands still
-/// while the caret moves within the field.
-pub(crate) fn scroll_to_caret(font: &font::Font, text: &str, caret: usize, first: usize) -> usize {
-    let room = (TEXT_W - CARET_W) as f32;
-    // Starting earlier leaves the caret past the right edge. Starting later
-    // than the end of the text needs leaves the field partly empty.
-    let earliest = font.tail_that_fits(split_at_char(text, caret).0, room, font::INPUT_SIZE);
-    let latest = font.tail_that_fits(text, room, font::INPUT_SIZE).min(caret);
-    first.min(latest).max(earliest)
-}
-
-/// The char offset in the input under a pointer x position, with first the
-/// first char drawn.
-pub(crate) fn input_char_at(font: &font::Font, text: &str, first: usize, x: f64) -> usize {
-    let (hidden, shown) = split_at_char(text, first);
-    let px = (x - TEXT_X as f64).max(0.0) as f32;
-    hidden.chars().count() + font.char_offset_at_x(shown, px, font::INPUT_SIZE)
+/// The char offset in the input under a pointer x position.
+pub(crate) fn input_char_at(font: &font::Font, text: &str, scroll: u32, x: f64) -> usize {
+    let px = (x - TEXT_X as f64).max(0.0) as f32 + scroll as f32;
+    font.char_offset_at_x(text, px, font::INPUT_SIZE)
 }
 
 /// What the caret and the selection look like this frame.
 pub(crate) struct Caret {
-    /// Char offset of the first char drawn, past zero once the text is longer
-    /// than the field.
-    pub first: usize,
+    /// How many pixels of the input are scrolled off the field's left edge.
+    pub scroll: u32,
     /// Char offset of the caret in the input text.
     pub offset: usize,
     /// The selected range, as char offsets.
@@ -208,11 +202,10 @@ pub(crate) fn draw_ui(
     theme: &Theme,
 ) {
     let cursor_visible = caret.visible;
-    let shown = split_at_char(input_text, caret.first).1;
     // Where a char offset in the input is drawn, stopping at the field's edges.
     let field_x = |offset: usize| {
-        let x = font.x_at_char_offset(shown, offset.saturating_sub(caret.first), font::INPUT_SIZE);
-        TEXT_X + (x as u32).min(TEXT_W)
+        let x = font.x_at_char_offset(input_text, offset, font::INPUT_SIZE) as u32;
+        TEXT_X + x.saturating_sub(caret.scroll).min(INPUT_W)
     };
 
     // A single flat surface; the selected row is the only part that washes.
@@ -233,15 +226,16 @@ pub(crate) fn draw_ui(
     }
 
     // Input text
-    if !shown.is_empty() {
+    if !input_text.is_empty() {
         pixels.draw_text(
             TEXT_X,
             text_y,
-            shown,
+            input_text,
             theme.text.argb(),
-            TEXT_W,
+            INPUT_W,
             font,
             font::INPUT_SIZE,
+            Overflow::Scroll(caret.scroll),
         );
     }
 
@@ -334,6 +328,7 @@ fn draw_row(
         TEXT_W,
         font,
         font::NAME_SIZE,
+        Overflow::Stop,
     );
     pixels.draw_text(
         TEXT_X,
@@ -343,6 +338,7 @@ fn draw_row(
         TEXT_W,
         font,
         font::SUBTITLE_SIZE,
+        Overflow::Stop,
     );
 }
 
@@ -366,6 +362,7 @@ fn draw_line(
         TEXT_W,
         font,
         font::NAME_SIZE,
+        Overflow::Stop,
     );
     let detail_x = title_w + DETAIL_GAP;
     if !detail.is_empty() && detail_x < TEXT_W {
@@ -377,6 +374,7 @@ fn draw_line(
             TEXT_W - detail_x,
             font,
             font::NAME_SIZE,
+            Overflow::Stop,
         );
     }
 }
@@ -401,12 +399,50 @@ fn draw_preview_row(
 mod tests {
     use crate::ui::*;
 
+    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test-font.ttf");
+
     fn fixture_font() -> font::Font {
-        font::Font::from_path(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/test-font.ttf"
-        ))
-        .expect("fixture font")
+        font::Font::from_path(FIXTURE).expect("fixture font")
+    }
+
+    /// The fixture font with letters of different widths. In the file they all
+    /// share one, so this gives a copy a width table with an entry for each.
+    fn uneven_font() -> font::Font {
+        let mut file = std::fs::read(FIXTURE).expect("read the fixture");
+        let entry = |file: &[u8], tag: &[u8]| {
+            let mut entries = (12..).step_by(16).take(file[5] as usize);
+            entries.find(|&at| &file[at..at + 4] == tag).expect("table")
+        };
+        let offset = |file: &[u8], tag: &[u8]| {
+            let at = entry(file, tag) + 8;
+            u32::from_be_bytes(file[at..at + 4].try_into().expect("offset")) as usize
+        };
+        let glyphs = offset(&file, b"maxp") + 4;
+        let glyphs = u16::from_be_bytes([file[glyphs], file[glyphs + 1]]);
+
+        let table: Vec<u8> = (0..glyphs)
+            .flat_map(|glyph| [500 + glyph * 397 % 1100, 0])
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let (at, end) = (entry(&file, b"hmtx"), file.len() as u32);
+        file[at + 8..at + 12].copy_from_slice(&end.to_be_bytes());
+        file[at + 12..at + 16].copy_from_slice(&(table.len() as u32).to_be_bytes());
+        file.extend(table);
+        // How many widths the table holds, and that the font is not fixed pitch.
+        let count = offset(&file, b"hhea") + 34;
+        file[count..count + 2].copy_from_slice(&glyphs.to_be_bytes());
+        let fixed = offset(&file, b"post") + 12;
+        file[fixed..fixed + 4].fill(0);
+
+        let path = format!(
+            "{}/bnk_uneven_{}.ttf",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::write(&path, file).expect("write the copy");
+        let font = font::Font::from_path(&path);
+        let _ = std::fs::remove_file(&path);
+        font.expect("the uneven font")
     }
 
     /// A point comfortably inside the window horizontally, which is what every
@@ -489,7 +525,7 @@ mod tests {
             Default::default(),
         );
         let caret = Caret {
-            first: 0,
+            scroll: 0,
             offset: 0,
             selection: None,
             visible: false,
@@ -699,71 +735,114 @@ mod tests {
         assert!(!input_box_contains(TEXT_X as f64, RESULTS_START_Y as f64));
     }
 
+    /// The input field with the caret at an offset, scrolled from where it was.
+    /// Returns the frame and the new scroll.
+    fn field(
+        font: &font::Font,
+        text: &str,
+        offset: usize,
+        selection: Option<(usize, usize)>,
+        visible: bool,
+        scroll: u32,
+    ) -> (Vec<u32>, u32) {
+        let theme = Theme::DEFAULT;
+        let state = AppState::new(
+            desktop::Catalog::new().expect("catalog"),
+            Default::default(),
+        );
+        let scroll = scroll_to_caret(font, text, offset, scroll);
+        let caret = Caret {
+            scroll,
+            offset,
+            selection,
+            visible,
+        };
+        let mut buf = shm::PixelBuffer::new(WINDOW_WIDTH, calculate_height(0, theme.rows))
+            .expect("offscreen buffer");
+        draw_ui(&mut buf, text, &state, &[], font, false, &caret, &theme);
+        (buf.pixels_u32().to_vec(), scroll)
+    }
+
+    /// The columns where two frames of the input field differ, first to last.
+    fn changed(a: &[u32], b: &[u32]) -> Option<(u32, u32)> {
+        let differs = |x: &u32| (0..INPUT_BOX_H).any(|y| at(a, *x, y) != at(b, *x, y));
+        let first = (0..WINDOW_WIDTH).find(differs)?;
+        Some((first, (first..WINDOW_WIDTH).rev().find(differs)?))
+    }
+
     /// The field scrolls when the caret would leave it and stands still
     /// otherwise, and it is full whenever the text is longer than it.
     #[test]
     fn the_field_scrolls_only_as_far_as_the_caret_needs() {
         let font = fixture_font();
         let long = "abcdefghij".repeat(20);
-        let scroll = |text: &str, caret, first| scroll_to_caret(&font, text, caret, first);
+        let x = |offset| font.x_at_char_offset(&long, offset, font::INPUT_SIZE) as u32;
+        let scroll = |text: &str, caret, from| scroll_to_caret(&font, text, caret, from);
 
         assert_eq!(scroll("app", 3, 0), 0, "short text");
         let end = scroll(&long, 200, 0);
-        assert!(end > 0 && end < 200, "typed past the edge: {end}");
-        assert_eq!(scroll(&long, end + 5, end), end, "moved within the field");
-        assert_eq!(scroll(&long, end, end), end, "moved to the left edge");
-        assert_eq!(scroll(&long, end - 1, end), end - 1, "moved past it");
+        assert_eq!(end, x(200) + CARET_W - INPUT_W, "typed past the edge");
+        let inside = (0..200).find(|&i| x(i) >= end).expect("a char in view");
+        assert_eq!(scroll(&long, inside, end), end, "moved within the field");
+        assert_eq!(scroll(&long, inside - 1, end), x(inside - 1), "moved past");
         assert_eq!(scroll(&long, 0, end), 0, "Home");
-        assert_eq!(scroll(&long[..190], 190, end), end - 10, "deleted ten");
+        let shorter = scroll(&long[..190], 190, end);
+        assert_eq!(shorter, x(190) + CARET_W - INPUT_W, "deleted ten");
         assert_eq!(scroll("app", 3, end), 0, "replaced with short text");
     }
 
-    /// Only the gutter lies past the field, so nothing of a long input shows
-    /// there: not the caret at its end, nor a selection of all of it.
+    /// Typing moves the caret right until the space past it is as wide as the
+    /// padding left of the text, and there it stays, whichever letters are
+    /// scrolled off the other side.
+    #[test]
+    fn typing_never_moves_the_caret_back() {
+        let font = uneven_font();
+        let text = "the quick brown fox jumps over a lazy dog ".repeat(4);
+        let (mut scroll, mut last) = (0, 0);
+        for typed in 1..=text.len() {
+            let text = &text[..typed];
+            let (with, now) = field(&font, text, typed, None, true, scroll);
+            let (without, _) = field(&font, text, typed, None, false, scroll);
+            scroll = now;
+            let (left, right) = changed(&with, &without).expect("the caret shows");
+            assert!(left >= last, "from {last} to {left} at {typed} letters");
+            assert!(right < WINDOW_WIDTH - TEXT_X, "caret up to {right}");
+            last = left;
+        }
+        assert!(scroll > 0, "the text is longer than the field");
+        assert_eq!(last + CARET_W, WINDOW_WIDTH - TEXT_X);
+    }
+
+    /// The padding on both sides stays clear, whatever part of a long input the
+    /// field shows and with all of it selected.
     #[test]
     fn a_long_input_stays_inside_the_field() {
         let font = fixture_font();
-        let theme = Theme::DEFAULT;
-        let state = AppState::new(
-            desktop::Catalog::new().expect("catalog"),
-            Default::default(),
-        );
         let text = "abcdefghij".repeat(20);
-        let draw = |offset, selection, visible| {
-            let first = scroll_to_caret(&font, &text, offset, 0);
-            let caret = Caret {
-                first,
-                offset,
-                selection,
-                visible,
-            };
-            let mut buf = shm::PixelBuffer::new(WINDOW_WIDTH, calculate_height(0, theme.rows))
-                .expect("offscreen buffer");
-            draw_ui(&mut buf, &text, &state, &[], &font, false, &caret, &theme);
-            buf.pixels_u32().to_vec()
-        };
-        let row = INPUT_BOX_H / 2;
-        let columns = |frame: &[u32], color: Color| -> Vec<u32> {
-            (0..WINDOW_WIDTH)
-                .filter(|&x| at(frame, x, row) == color.argb())
-                .collect()
-        };
-        let field = TEXT_X..TEXT_X + TEXT_W;
+        let (empty, _) = field(&font, "", 0, None, false, 0);
+        let (_, end) = field(&font, &text, 200, None, false, 0);
+        for offset in [0, 1, 50, 99, 150, 200] {
+            for selection in [None, Some((0, 200))] {
+                let (frame, _) = field(&font, &text, offset, selection, true, end);
+                let (left, right) = changed(&frame, &empty).expect("text shows");
+                assert!(left >= TEXT_X, "drawn from {left}");
+                assert!(right < WINDOW_WIDTH - TEXT_X, "drawn up to {right}");
+            }
+        }
+    }
 
-        let caret = columns(&draw(200, None, true), theme.caret);
-        let hidden = columns(&draw(200, None, false), theme.caret);
-        let drawn: Vec<_> = caret.iter().filter(|x| !hidden.contains(x)).collect();
-        assert!(!drawn.is_empty(), "the caret at the end of the text shows");
-        assert!(caret.iter().all(|x| field.contains(x)), "caret: {caret:?}");
-
-        // All of it selected from the end, as Shift+Home leaves it.
-        let selected = columns(&draw(0, Some((0, 200)), false), theme.selection);
-        assert!(!selected.is_empty(), "the selection shows");
-        assert!(
-            selected.iter().all(|x| field.contains(x)),
-            "selection up to {:?}",
-            selected.last()
-        );
+    #[test]
+    fn a_click_in_a_scrolled_input_lands_on_the_letter_drawn_there() {
+        let font = fixture_font();
+        let text = "WilliWMM..ii@l".repeat(10);
+        let scroll = scroll_to_caret(&font, &text, text.len(), 0);
+        for offset in 0..=text.len() {
+            let x = font.x_at_char_offset(&text, offset, font::INPUT_SIZE);
+            if x >= scroll as f32 {
+                let pointer = TEXT_X as f64 + (x - scroll as f32) as f64;
+                assert_eq!(input_char_at(&font, &text, scroll, pointer), offset);
+            }
+        }
     }
 
     #[test]

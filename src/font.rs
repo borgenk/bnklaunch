@@ -5,6 +5,7 @@
 //! from FreeType; this module owns font discovery, layout, and the blit.
 
 use core::cell::RefCell;
+use core::ops::Range;
 
 use crate::platform::arena::ArrayVec;
 use crate::platform::error::{Error, Result};
@@ -205,6 +206,16 @@ fn font_roots(in_flatpak: bool, home: Option<&str>) -> ArrayVec<ScanPath, MAX_FO
     roots
 }
 
+/// What becomes of text wider than its box.
+#[derive(Clone, Copy)]
+pub enum Overflow {
+    /// It ends at the last glyph that fits whole.
+    Stop,
+    /// It is drawn this many pixels to the left, and glyphs are cut at the
+    /// edges of the box.
+    Scroll(u32),
+}
+
 impl Font {
     /// Load the best available system font.
     pub fn load() -> Result<Self> {
@@ -252,6 +263,7 @@ impl Font {
         color: u32,
         max_width: u32,
         size: f32,
+        overflow: Overflow,
     ) -> u32 {
         let px = pixel_size(size);
         // load_face validated every UI size, so this cannot fail for the sizes
@@ -259,10 +271,19 @@ impl Font {
         let _ = self.face.set_pixel_size(px);
         let (ascent, _descent) = self.face.line_metrics();
 
+        let scroll = match overflow {
+            Overflow::Stop => 0,
+            Overflow::Scroll(scroll) => scroll,
+        };
+        // Unscrolled, the first glyph may reach a little left of its origin.
+        let clip_left = if scroll > 0 { x as i32 } else { 0 };
+        let clip = clip_left..(x + max_width) as i32;
+
+        // The pen runs over the unscrolled text, so every glyph lands on the
+        // same whole pixel relative to the others however far it is scrolled.
         let baseline_y = y as f32 + ascent;
         let mut cursor_x = x as f32;
-        let max_x = (x + max_width) as f32;
-        let clip_x = max_x as i32;
+        let max_x = (x + max_width + scroll) as f32;
 
         let mut cache = self.cache.borrow_mut();
         for ch in text.chars() {
@@ -270,11 +291,15 @@ impl Font {
                 continue;
             };
 
-            if cursor_x + glyph.advance > max_x {
+            let past_the_end = match overflow {
+                Overflow::Stop => cursor_x + glyph.advance > max_x,
+                Overflow::Scroll(_) => cursor_x >= max_x,
+            };
+            if past_the_end {
                 break;
             }
 
-            let gx = cursor_x as i32 + glyph.left;
+            let gx = cursor_x as i32 - scroll as i32 + glyph.left;
             let gy = baseline_y as i32 - glyph.top;
 
             // Clip to the text box: a glyph can fit by advance yet have ink
@@ -283,7 +308,7 @@ impl Font {
                 pixels,
                 buf_width,
                 buf_height,
-                clip_x,
+                &clip,
                 gx,
                 gy,
                 cache.coverage(&glyph),
@@ -323,21 +348,6 @@ impl Font {
             .sum()
     }
 
-    /// The earliest char offset from which the text fits in width.
-    pub fn tail_that_fits(&self, text: &str, width: f32, size: f32) -> usize {
-        let px = pixel_size(size);
-        let mut start = text.chars().count();
-        let mut used = 0.0f32;
-        for ch in text.chars().rev() {
-            used += self.advance(ch, px);
-            if used > width {
-                break;
-            }
-            start -= 1;
-        }
-        start
-    }
-
     /// Find the char offset closest to a pixel x position (for mouse hit-testing).
     pub fn char_offset_at_x(&self, text: &str, x: f32, size: f32) -> usize {
         let px = pixel_size(size);
@@ -366,7 +376,7 @@ fn blit_coverage(
     pixels: &mut [u32],
     buf_width: u32,
     buf_height: u32,
-    clip_x: i32,
+    clip: &Range<i32>,
     gx: i32,
     gy: i32,
     bitmap: &[u8],
@@ -386,8 +396,9 @@ fn blit_coverage(
     // Clip once for the whole glyph rather than testing every pixel against
     // four bounds. What is left is the rectangle of the glyph that lands inside
     // the buffer and inside the text box, and every pixel in it is in range.
-    let right = (buf_width as i32).min(clip_x);
-    let col_start = (-gx).max(0) as usize;
+    let left = clip.start.max(0);
+    let right = clip.end.min(buf_width as i32);
+    let col_start = (left - gx).max(0) as usize;
     let col_end = ((right - gx).max(0) as usize).min(glyph_width);
     let row_start = (-gy).max(0) as usize;
     let row_end = ((buf_height as i32 - gy).max(0) as usize).min(glyph_height);
@@ -880,7 +891,18 @@ mod tests {
         let mut scratch = vec![0u32; (w * h) as usize];
         for _ in 0..2 * (INK_CAP / per_round + 1) {
             for (ch, size) in [(a, size_a), (b, size_b)] {
-                font.render_text(&mut scratch, w, h, 0, 0, &ch.to_string(), !0, w, size);
+                font.render_text(
+                    &mut scratch,
+                    w,
+                    h,
+                    0,
+                    0,
+                    &ch.to_string(),
+                    !0,
+                    w,
+                    size,
+                    Overflow::Stop,
+                );
             }
         }
 
@@ -895,6 +917,7 @@ mod tests {
             !0,
             w,
             fresh_size,
+            Overflow::Stop,
         );
         assert!(
             pixels.iter().any(|&p| p != 0),
@@ -907,7 +930,18 @@ mod tests {
         let font = load_fixture_font();
         let (w, h) = (200u32, 40u32);
         let mut pixels = vec![0u32; (w * h) as usize];
-        let width = font.render_text(&mut pixels, w, h, 2, 2, "Hi", 0xFFFF_FFFF, w, NAME_SIZE);
+        let width = font.render_text(
+            &mut pixels,
+            w,
+            h,
+            2,
+            2,
+            "Hi",
+            0xFFFF_FFFF,
+            w,
+            NAME_SIZE,
+            Overflow::Stop,
+        );
         assert!(width > 0, "rendered width should be positive");
         assert!(
             pixels.iter().any(|&p| p != 0),
@@ -925,7 +959,18 @@ mod tests {
         let black = 0xFF00_0000;
 
         let mut pixels = vec![black; (w * h) as usize];
-        font.render_text(&mut pixels, w, h, 2, 2, "Hi", 0x8080_8080, w, NAME_SIZE);
+        font.render_text(
+            &mut pixels,
+            w,
+            h,
+            2,
+            2,
+            "Hi",
+            0x8080_8080,
+            w,
+            NAME_SIZE,
+            Overflow::Stop,
+        );
         assert!(
             pixels.iter().any(|&p| p != black),
             "half-alpha white should still mark the buffer"
@@ -938,7 +983,18 @@ mod tests {
         );
 
         let mut pixels = vec![black; (w * h) as usize];
-        font.render_text(&mut pixels, w, h, 2, 2, "Hi", 0x0000_0000, w, NAME_SIZE);
+        font.render_text(
+            &mut pixels,
+            w,
+            h,
+            2,
+            2,
+            "Hi",
+            0x0000_0000,
+            w,
+            NAME_SIZE,
+            Overflow::Stop,
+        );
         assert!(
             pixels.iter().all(|&p| p == black),
             "a color with no alpha should leave the buffer alone"
@@ -967,18 +1023,79 @@ mod tests {
             0xFFFF_FFFF,
             w * 4,
             NAME_SIZE,
+            Overflow::Stop,
         );
         assert!(width > 0);
 
         // Drawn at the very top, where a glyph's ink rises above the baseline
         // and out of the buffer.
         let mut pixels = vec![0u32; (w * h) as usize];
-        font.render_text(&mut pixels, w, h, 0, 0, "Wg", 0xFFFF_FFFF, w, NAME_SIZE);
+        font.render_text(
+            &mut pixels,
+            w,
+            h,
+            0,
+            0,
+            "Wg",
+            0xFFFF_FFFF,
+            w,
+            NAME_SIZE,
+            Overflow::Stop,
+        );
 
         // And with the text box ending before the buffer does, which is the case
         // the input field draws: the glyph fits the buffer but not the box.
         let mut pixels = vec![0u32; (w * h) as usize];
-        font.render_text(&mut pixels, w, h, 0, 2, "WW", 0xFFFF_FFFF, 6, NAME_SIZE);
+        font.render_text(
+            &mut pixels,
+            w,
+            h,
+            0,
+            2,
+            "WW",
+            0xFFFF_FFFF,
+            6,
+            NAME_SIZE,
+            Overflow::Stop,
+        );
+    }
+
+    /// Scrolled text is the same picture moved left, cut at both edges of its
+    /// box.
+    #[test]
+    fn scrolled_text_is_the_unscrolled_text_moved() {
+        let font = load_fixture_font();
+        let (w, h) = (400u32, 40u32);
+        let (x, box_w, text) = (10, 50, "Wide jigs, Milk & all");
+        let draw = |max_width, overflow| {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            font.render_text(
+                &mut pixels,
+                w,
+                h,
+                x,
+                2,
+                text,
+                !0,
+                max_width,
+                INPUT_SIZE,
+                overflow,
+            );
+            pixels
+        };
+        let whole = draw(w - x, Overflow::Stop);
+        for scroll in 1..60 {
+            let scrolled = draw(box_w, Overflow::Scroll(scroll));
+            for (i, &pixel) in scrolled.iter().enumerate() {
+                let column = i as u32 % w;
+                let expected = if (x..x + box_w).contains(&column) {
+                    whole[i + scroll as usize]
+                } else {
+                    0
+                };
+                assert_eq!(pixel, expected, "column {column} at scroll {scroll}");
+            }
+        }
     }
 
     #[test]
@@ -988,7 +1105,18 @@ mod tests {
         let mut full = vec![0u32; (w * h) as usize];
         let mut clipped = vec![0u32; (w * h) as usize];
 
-        let full_w = font.render_text(&mut full, w, h, 0, 2, "WWWWWW", 0xFFFF_FFFF, w, NAME_SIZE);
+        let full_w = font.render_text(
+            &mut full,
+            w,
+            h,
+            0,
+            2,
+            "WWWWWW",
+            0xFFFF_FFFF,
+            w,
+            NAME_SIZE,
+            Overflow::Stop,
+        );
         // A max_width well under the full extent must cut the run short.
         let narrow = full_w / 2;
         let clipped_w = font.render_text(
@@ -1001,6 +1129,7 @@ mod tests {
             0xFFFF_FFFF,
             narrow,
             NAME_SIZE,
+            Overflow::Stop,
         );
         assert!(clipped_w <= narrow, "clipped width stays within max_width");
         assert!(clipped_w < full_w, "clipping should shorten the run");

@@ -344,9 +344,8 @@ fn event_loop(
     let (mut results, mut total_rows) =
         resolve_results(&last_query, search_enabled, &state.entries, &state.recents);
 
-    // The first char of the input on screen, past zero once the text is longer
-    // than the field.
-    let mut first_char = 0;
+    // How many pixels of the input are scrolled off the field's left edge.
+    let mut input_scroll = 0;
 
     // Whatever changes the picture marks it here, and the next turn paints it
     // once, as soon as the compositor is ready for a frame. Until then the loop
@@ -400,7 +399,7 @@ fn event_loop(
                 font,
                 search_enabled,
                 theme,
-                first_char,
+                input_scroll,
                 cursor_visible,
             )?
         {
@@ -522,7 +521,7 @@ fn event_loop(
             client,
             &mut state.selected,
             font,
-            first_char,
+            input_scroll,
             total_rows,
             theme.rows,
         );
@@ -544,7 +543,7 @@ fn event_loop(
             let text = client.editor.text_owned();
             let query_changed = text != last_query;
             last_query = text;
-            first_char = ui::scroll_to_caret(font, &text, client.editor.cursor(), first_char);
+            input_scroll = ui::scroll_to_caret(font, &text, client.editor.cursor(), input_scroll);
             (results, total_rows) =
                 resolve_results(&text, search_enabled, &state.entries, &state.recents);
 
@@ -654,12 +653,12 @@ fn repaint(
     font: &font::Font,
     search_enabled: bool,
     theme: &Theme,
-    first_char: usize,
+    input_scroll: u32,
     cursor_visible: bool,
 ) -> Result<bool> {
     let text = client.editor.text_owned();
     let caret = ui::Caret {
-        first: first_char,
+        scroll: input_scroll,
         offset: client.editor.cursor(),
         selection: client.editor.selection(),
         visible: cursor_visible,
@@ -690,7 +689,7 @@ fn handle_pointer_input(
     client: &mut Client,
     selected: &mut usize,
     font: &font::Font,
-    first_char: usize,
+    input_scroll: u32,
     total_rows: usize,
     rows: ui::Rows,
 ) {
@@ -708,7 +707,7 @@ fn handle_pointer_input(
             return;
         }
         if ui::input_box_contains(x, y) {
-            let char_offset = ui::input_char_at(font, client.editor.text(), first_char, x);
+            let char_offset = ui::input_char_at(font, client.editor.text(), input_scroll, x);
             client.handle_pointer_click(char_offset);
         } else {
             // Only a press in the input box starts a selection.
@@ -720,7 +719,7 @@ fn handle_pointer_input(
     if let Some((x, y)) = client.pointer.dragging.take()
         && ui::input_box_contains(x, y)
     {
-        let char_offset = ui::input_char_at(font, client.editor.text(), first_char, x);
+        let char_offset = ui::input_char_at(font, client.editor.text(), input_scroll, x);
         client.handle_pointer_drag(char_offset);
     }
 }

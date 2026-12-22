@@ -196,7 +196,7 @@ fn measure_all() -> Vec<Measurement> {
         Default::default(),
     );
     let caret = crate::ui::Caret {
-        first: 0,
+        scroll: 0,
         offset: 3,
         selection: None,
         visible: true,

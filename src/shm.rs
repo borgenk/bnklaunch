@@ -162,6 +162,7 @@ impl PixelBuffer {
         max_width: u32,
         font: &crate::font::Font,
         size: f32,
+        overflow: crate::font::Overflow,
     ) -> u32 {
         let width = self.width;
         let height = self.height;
@@ -175,6 +176,7 @@ impl PixelBuffer {
             color,
             max_width,
             size,
+            overflow,
         )
     }
 }

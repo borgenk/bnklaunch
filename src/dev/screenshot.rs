@@ -41,8 +41,9 @@ const SCENE_THEME: Theme = Theme {
     ..Theme::DEFAULT
 };
 
-/// Where the columns past every text run start: TEXT_W stops a name or a command
-/// line well short of the window edge, and only window colors reach past it.
+/// Where the columns past the text start: TEXT_W stops a name or a command line
+/// well short of the window edge, and nothing is typed in the scene, so only
+/// window colors reach past it.
 const GUTTER_X: u32 = TEXT_X + TEXT_W;
 
 /// Per-channel difference at which a pixel counts as another color. Above the
@@ -75,7 +76,7 @@ fn frame(font: &Font) -> (Vec<u32>, u32, u32) {
 
     let state = AppState::new(Catalog::new().expect("catalog"), Default::default());
     let caret = Caret {
-        first: 0,
+        scroll: 0,
         offset: QUERY.chars().count(),
         selection: None,
         visible: true,
