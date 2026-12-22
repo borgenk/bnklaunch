@@ -468,7 +468,11 @@ fn event_loop(
             input_pending = dispatch_some(client)?;
         }
         client.process_key_repeat();
-        client.advance_paste();
+        // A click counts against the rows on screen, so pasted text, which brings
+        // others, waits a turn for it.
+        if client.pointer.clicked.is_none() {
+            client.advance_paste();
+        }
 
         // Handle pending actions. Up and Down wrap around the result list. A
         // move only repaints the highlight; it must not touch the caret blink.
@@ -671,6 +675,8 @@ fn handle_pointer_input(
         // the last pass from resizing a window that is about to go away.
         if let Some(row) = ui::row_at(x, y, total_rows, rows) {
             *selected = row;
+            // The pasted text would change the list the row was clicked in.
+            client.paste = None;
             client.input_changed = false;
             client.pending_action = PendingAction::Launch;
             client.running = false;

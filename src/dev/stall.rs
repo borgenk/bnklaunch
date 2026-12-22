@@ -1523,3 +1523,39 @@ fn a_press_right_after_a_drag_starts_over() {
     assert_eq!(out.result, Ok(()));
     assert_eq!(out.text, "bab");
 }
+
+/// A click on a row launches that row at once. A paste still arriving is dropped,
+/// since its text would put another list under the click.
+#[test]
+fn a_click_while_a_paste_arrives_launches_the_clicked_row() {
+    if Ring::new(8).is_err() {
+        return;
+    }
+    let mut h = Harness::start("click-paste");
+    h.tap_to_frame(KEY_A, Duration::from_secs(1));
+    h.peer.offer_selection();
+    h.ctrl_tap(KEY_V);
+    let asked = h
+        .peer
+        .pump_until(Instant::now() + Duration::from_secs(1), |p| {
+            !p.paste_pipes.is_empty()
+        });
+    assert!(asked, "the paste never asked for the data");
+    let second_row = (0..600)
+        .find(|&y| ui::row_at(300.0, f64::from(y), 12, Theme::DEFAULT.rows) == Some(1))
+        .expect("a second row");
+    h.peer.pointer_enter(300, second_row);
+    h.peer.button(true);
+    h.peer.pump_for(Duration::from_millis(50));
+    let pipe = h.peer.paste_pipes.pop().expect("pipe");
+    // The launcher may have closed its end by now, which is as good an answer.
+    let _ = syscall::write_fd(pipe.as_raw_fd(), b"b");
+    drop(pipe);
+
+    let out = h
+        .ended_within(Duration::from_secs(1))
+        .expect("the click launched nothing");
+    assert_eq!(out.result, Ok(()));
+    assert!(out.launch);
+    assert_eq!((out.selected, out.text.as_str()), (1, "a"));
+}
