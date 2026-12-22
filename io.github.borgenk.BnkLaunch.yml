@@ -33,14 +33,15 @@ finish-args:
 
 # .cargo/config.toml and rust-toolchain.toml are skipped below. -Z build-std
 # cannot run offline, since rebuilding the standard library needs its own
-# crates.io dependencies, and it is worth about two kilobytes on a core-only
-# binary. So the target moves to the command line, Cargo.toml's release profile
-# supplies the panic strategy, and the extension's nightly is what compiles,
-# rustup not being here to install the pinned one.
+# crates.io dependencies. So the target moves to the command line, the panic
+# strategy becomes abort, since immediate-abort needs a rebuilt core, and the
+# extension's nightly is what compiles, rustup not being here to install the
+# pinned one.
 build-options:
   append-path: /usr/lib/sdk/rust-nightly/bin
   env:
     CARGO_HOME: /run/build/bnklaunch/cargo
+    CARGO_PROFILE_RELEASE_PANIC: abort
 
 modules:
   - name: bnklaunch

@@ -1,22 +1,23 @@
+cargo-features = ["panic-immediate-abort"]
+
 [package]
 name = "bnklaunch"
 version = "0.3.4"
 edition = "2024"
+license = "MIT"
 
 [profile.release]
-opt-level = 3          # Max optimization for speed
-lto = true             # Link-time optimization (better perf + smaller binary)
-codegen-units = 1      # Single codegen unit for better optimization
-panic = "abort"        # No unwinding, smaller binary
-strip = true           # Strip symbols
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "immediate-abort"
+strip = true
 
 [profile.release-small]
 inherits = "release"
-opt-level = "z"        # Optimize for size over speed
+opt-level = "z"
 
-# The performance gate runs under the test harness, which needs unwinding, but
-# timing a debug build says nothing about the binary anyone runs. So: release
-# optimizations, unwinding panics.
+# Runs under the test harness, which needs unwinding.
 [profile.perf]
 inherits = "release"
 panic = "unwind"
